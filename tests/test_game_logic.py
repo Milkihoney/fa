@@ -36,38 +36,37 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["status"], "started")
         self.assertEqual(status["match_id"], joined["match_id"])
 
-    async def test_solo_words_allows_repeated_word_and_bot_replies(self):
-        started = await main.api_solo_start(main.QueueRequest(game="words", difficulty="medium"), None, "601")
-        match_id = started["match_id"]
+    async def test_global_words_is_shared_and_rejects_repeats_and_self_turns(self):
+        first = await main.api_global_words_join(None, "701")
+        second = await main.api_global_words_join(None, "702")
+        self.assertEqual(first["match_id"], second["match_id"])
+        match_id = first["match_id"]
 
         with closing(main.db()) as con:
             row = con.execute("SELECT state FROM matches WHERE id=?", (match_id,)).fetchone()
             state = json.loads(row["state"])
-            # "заказ" ends in З, so it is a valid continuation of itself.
+        self.assertTrue(state["global_mode"])
+        self.assertEqual(set(state["players"]), {701, 702})
+
+        # Force a known chain start; duplicate words are rejected by the shared server state.
+        with closing(main.db()) as con:
+            row = con.execute("SELECT state FROM matches WHERE id=?", (match_id,)).fetchone()
+            state = json.loads(row["state"])
             state["word"] = "заказ"
             state["used"] = ["заказ"]
-            state["round"] = 1
-            state["turn"] = 0
-            state["deadline"] = time.time() + main.TURN_SECONDS
             con.execute("UPDATE matches SET state=? WHERE id=?",
                         (json.dumps(state, ensure_ascii=False), match_id))
             con.commit()
 
-        await main.api_match_action(
-            match_id,
-            main.ActionRequest(action="word", value="заказ"),
-            None,
-            "601",
-        )
+        with self.assertRaises(main.HTTPException) as duplicate:
+            await main.api_match_action(match_id, main.ActionRequest(action="word", value="заказ"), None, "702")
+        self.assertEqual(duplicate.exception.status_code, 409)
 
-        with main.db() as con:
-            row = con.execute("SELECT state FROM matches WHERE id=?", (match_id,)).fetchone()
-            state = json.loads(row["state"])
+        await main.api_match_action(match_id, main.ActionRequest(action="word", value="забор"), None, "701")
+        with self.assertRaises(main.HTTPException) as same_player:
+            await main.api_match_action(match_id, main.ActionRequest(action="word", value="работа"), None, "701")
+        self.assertEqual(same_player.exception.status_code, 409)
 
-        self.assertEqual(state["history"][0]["word"], "заказ")
-        self.assertEqual(state["history"][1]["user"], -1)
-        self.assertEqual(state["turn"], 0)
-        self.assertEqual(state["round"], 3)
 
     async def test_common_verbs_are_valid_words(self):
         self.assertTrue(main.valid_word("читать"))
