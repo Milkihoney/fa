@@ -102,6 +102,38 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
         finally:
             main.BOT_TOKEN = old_token
 
+    async def test_demo_auth_is_only_available_on_localhost(self):
+        old_mode, old_url = main.DEV_MODE, main.PUBLIC_URL
+        try:
+            main.DEV_MODE = True
+            main.PUBLIC_URL = "https://public.example"
+            with self.assertRaises(main.HTTPException) as error:
+                await main.current_user(None, "900000001")
+            self.assertEqual(error.exception.status_code, 401)
+
+            main.PUBLIC_URL = "http://localhost:8000"
+            user = await main.current_user(None, "900000001")
+            self.assertEqual(user["id"], 900000001)
+        finally:
+            main.DEV_MODE, main.PUBLIC_URL = old_mode, old_url
+
+    def test_embedded_mini_app_javascript_compiles(self):
+        import re
+        import shutil
+        import subprocess
+        if not shutil.which("node"):
+            self.skipTest("Node.js is not installed")
+        match = re.search(r"<script>\\s*(.*?)\\s*</script>", main.HTML, re.S)
+        self.assertIsNotNone(match, "Inline Mini App script not found")
+        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8") as script:
+            script.write(match.group(1))
+            script.flush()
+            checked = subprocess.run(
+                ["node", "--check", script.name],
+                text=True, capture_output=True, timeout=15
+            )
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
     async def test_friend_room_requires_owner_to_cancel_and_starts_for_both(self):
         room = await main.api_room_create(main.RoomCreateRequest(game="words"), None, "501")
         code = room["code"]
