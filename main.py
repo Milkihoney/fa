@@ -276,10 +276,22 @@ def verify_init_data(init_data: str) -> dict[str, Any]:
         raise HTTPException(401, f"Не удалось проверить авторизацию Telegram ({reason})")
 
 
+def local_demo_enabled() -> bool:
+    # A misconfigured DEV_MODE on a public host must never become an auth bypass.
+    return DEV_MODE and PUBLIC_URL.startswith(("http://localhost", "http://127.0.0.1"))
+
+
 async def current_user(x_telegram_init_data: str | None, x_demo_user: str | None = None) -> dict[str, Any]:
-    if DEV_MODE and x_demo_user:
-        uid = int(x_demo_user)
+    if local_demo_enabled() and x_demo_user:
+        try:
+            uid = int(x_demo_user)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Некорректный тестовый пользователь")
+        if uid <= 0:
+            raise HTTPException(400, "Некорректный тестовый пользователь")
         user = {"id": uid, "first_name": f"Игрок {uid % 1000}", "username": "demo"}
+    elif local_demo_enabled() and not x_telegram_init_data:
+        user = {"id": 900000001, "first_name": "Demo", "username": "demo"}
     else:
         user = verify_init_data(x_telegram_init_data or "")
     uid = int(user["id"])
