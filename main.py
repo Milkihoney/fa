@@ -825,6 +825,12 @@ async def stop_game_cmd(message: Message):
     if not message.chat or message.chat.type == "private":
         return
     with closing(db()) as con:
+        row = con.execute("SELECT game,state FROM chat_games WHERE chat_id=?", (message.chat.id,)).fetchone()
+        if row and row["game"] == "mafia":
+            state = json.loads(row["state"])
+            if state.get("owner") != message.from_user.id:
+                await message.answer("Остановить Мафию может только создатель комнаты.")
+                return
         con.execute("DELETE FROM chat_games WHERE chat_id=?", (message.chat.id,))
         con.execute("DELETE FROM local_mafia_players WHERE chat_id=?", (message.chat.id,))
         con.commit()
@@ -859,8 +865,8 @@ async def local_mafia_night_action(message: Message):
         if role != expected:
             await message.answer("Твоя роль не может выполнить это действие.")
             return
-        if target not in state["players"] or target == message.from_user.id:
-            await message.answer("Неверная цель.")
+        if target not in state["alive"] or target == message.from_user.id:
+            await message.answer("Неверная цель: выбери живого другого игрока.")
             return
         state.setdefault("night", {})[action] = target
         announcement = None
@@ -917,6 +923,9 @@ async def local_mafia_vote(message: Message):
             return
         if target not in state.get("alive", state["players"]):
             await message.answer("Этот игрок уже выбыл.")
+            return
+        if target == message.from_user.id:
+            await message.answer("Нельзя голосовать за себя.")
             return
         state.setdefault("votes", {})[str(message.from_user.id)] = target
         announcement = None
