@@ -162,6 +162,15 @@ def init_db() -> None:
             chat_id INTEGER PRIMARY KEY, game TEXT NOT NULL, state TEXT NOT NULL,
             updated_at REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS game_rooms (
+            code TEXT PRIMARY KEY, game TEXT NOT NULL, host_id INTEGER NOT NULL,
+            guest_id INTEGER, status TEXT NOT NULL DEFAULT 'waiting',
+            match_id TEXT, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+            FOREIGN KEY(host_id) REFERENCES users(id),
+            FOREIGN KEY(guest_id) REFERENCES users(id),
+            FOREIGN KEY(match_id) REFERENCES matches(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_game_rooms_status_expiry ON game_rooms(status, expires_at);
         CREATE TABLE IF NOT EXISTS local_mafia_players (
             chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, name TEXT NOT NULL,
             role TEXT DEFAULT '', alive INTEGER DEFAULT 1,
@@ -603,6 +612,12 @@ class ActionRequest(BaseModel):
     action: str
     value: str | int | None = None
 
+class RoomCreateRequest(BaseModel):
+    game: str
+
+class RoomJoinRequest(BaseModel):
+    code: str
+
 
 @app.get("/health")
 def health():
@@ -653,6 +668,88 @@ async def api_solo_start(payload: QueueRequest, x_telegram_init_data: str | None
         con.execute("UPDATE matches SET state=?,updated_at=? WHERE id=?", (json.dumps(state, ensure_ascii=False), time.time(), mid))
         con.commit()
     return {"status": "matched", "match_id": mid, "game": game}
+
+
+@app.post("/api/rooms/create")
+async def api_room_create(payload: RoomCreateRequest, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+    user = await current_user(x_telegram_init_data, x_demo_user)
+    if payload.game != "words" and payload.game not in GEO_MODES:
+        raise HTTPException(400, "Комнаты доступны для дуэлей: Слова и география")
+    with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        if active_match_for(con, user["id"]):
+            raise HTTPException(409, "Сначала завершите текущий матч")
+        con.execute("DELETE FROM game_rooms WHERE status='waiting' AND expires_at<?", (time.time(),))
+        con.execute("UPDATE game_rooms SET status='cancelled' WHERE host_id=? AND status='waiting'", (user["id"],))
+        code = None
+        for _ in range(10):
+            candidate = "".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=6))
+            if not con.execute("SELECT 1 FROM game_rooms WHERE code=?", (candidate,)).fetchone():
+                code = candidate
+                break
+        if not code:
+            raise HTTPException(503, "Не удалось создать код комнаты. Попробуйте ещё раз.")
+        now = time.time()
+        con.execute("INSERT INTO game_rooms(code,game,host_id,status,created_at,expires_at) VALUES(?,?,?,'waiting',?,?)",
+                    (code, payload.game, user["id"], now, now + 1800))
+        con.commit()
+    return {"status": "waiting", "code": code, "game": payload.game, "expires_in": 1800}
+
+
+@app.post("/api/rooms/join")
+async def api_room_join(payload: RoomJoinRequest, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+    user = await current_user(x_telegram_init_data, x_demo_user)
+    code = re.sub(r"[^A-Z0-9]", "", payload.code.upper())[:6]
+    if len(code) != 6:
+        raise HTTPException(400, "Введите шестизначный код комнаты")
+    with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        room = con.execute("SELECT * FROM game_rooms WHERE code=?", (code,)).fetchone()
+        if not room or room["status"] != "waiting" or room["expires_at"] < time.time():
+            raise HTTPException(404, "Комната не найдена или срок её действия истёк")
+        if int(room["host_id"]) == user["id"]:
+            raise HTTPException(400, "Нельзя присоединиться к собственной комнате с того же аккаунта")
+        if active_match_for(con, user["id"]):
+            raise HTTPException(409, "Сначала завершите текущий матч")
+        mid = create_match(con, room["game"], [int(room["host_id"]), user["id"]])
+        con.execute("UPDATE game_rooms SET guest_id=?,status='started',match_id=? WHERE code=? AND status='waiting'",
+                    (user["id"], mid, code))
+        con.commit()
+    await broadcast_match(mid)
+    return {"status": "matched", "match_id": mid, "game": room["game"]}
+
+
+@app.get("/api/rooms/{code}")
+async def api_room_status(code: str, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+    user = await current_user(x_telegram_init_data, x_demo_user)
+    code = re.sub(r"[^A-Z0-9]", "", code.upper())[:6]
+    with closing(db()) as con:
+        room = con.execute("SELECT * FROM game_rooms WHERE code=? AND host_id=?", (code, user["id"])).fetchone()
+        if not room:
+            raise HTTPException(404, "Комната не найдена")
+        if room["status"] == "waiting" and room["expires_at"] < time.time():
+            con.execute("UPDATE game_rooms SET status='expired' WHERE code=?", (code,))
+            con.commit()
+            return {"status": "expired"}
+        return {"status": room["status"], "match_id": room["match_id"], "game": room["game"]}
+
+
+@app.post("/api/rooms/{code}/cancel")
+async def api_room_cancel(code: str, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+    user = await current_user(x_telegram_init_data, x_demo_user)
+    code = re.sub(r"[^A-Z0-9]", "", code.upper())[:6]
+    with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        room = con.execute("SELECT * FROM game_rooms WHERE code=?", (code,)).fetchone()
+        if not room:
+            raise HTTPException(404, "Комната не найдена")
+        if int(room["host_id"]) != user["id"]:
+            raise HTTPException(403, "Только создатель комнаты может её закрыть")
+        if room["status"] != "waiting":
+            raise HTTPException(409, "Комната уже запущена или закрыта")
+        con.execute("UPDATE game_rooms SET status='cancelled' WHERE code=?", (code,))
+        con.commit()
+    return {"status": "cancelled"}
 
 
 @app.post("/api/queue/join")
@@ -1265,7 +1362,7 @@ button,input{font:inherit}button{border:1px solid transparent;border-radius:15px
 .title{font-size:21px;font-weight:850;letter-spacing:-.035em;margin:24px 2px 10px}.stat{font-size:25px;font-weight:850;letter-spacing:-.04em}.inputrow{display:flex;gap:9px;margin-top:12px}.inputrow input{min-width:0;flex:1;background:#0d1422;border:1px solid var(--line);border-radius:15px;padding:14px 15px;color:white}.inputrow input:focus{border-color:rgba(161,143,255,.75);box-shadow:0 0 0 3px rgba(146,120,255,.13);outline:0}.player{padding:13px 2px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}.player:last-child{border-bottom:0}.pill{display:inline-flex;align-items:center;background:rgba(133,153,194,.12);border:1px solid rgba(153,172,212,.12);border-radius:99px;padding:6px 11px;font-size:11px;color:#c1cce2;font-weight:650;white-space:nowrap}.notice{color:var(--mint);min-height:22px;margin:10px 0;font-size:13px;font-weight:650}.word{font-size:clamp(34px,9vw,46px);letter-spacing:.07em;font-weight:950;margin:17px 0 9px;background:linear-gradient(100deg,#fff,#c5b9ff 65%,#9dcfff);-webkit-background-clip:text;background-clip:text;color:transparent}.log{font-size:13px;line-height:1.85;color:var(--muted)}.center{text-align:center}.spacer{height:13px}#matchContent .card{animation:rise .28s ease both}#queue .card{padding:30px 20px}#queueEmoji{display:inline-grid;place-items:center;width:76px;height:76px;border-radius:24px;background:rgba(146,120,255,.14);border:1px solid rgba(168,150,255,.2);margin-bottom:5px}#queueTitle{font-size:23px;letter-spacing:-.035em;margin:8px 0}#profile .card .grid>div{padding:10px 12px;background:rgba(130,151,195,.07);border:1px solid var(--line);border-radius:15px}#online{color:#9fe9d2}
 @keyframes rise{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:translateY(0)}}@media(max-width:420px){.wrap{padding:16px 13px 105px}.top{margin-bottom:22px}.hero{padding:22px 18px}.hero h2{font-size:24px}.game{min-height:132px;padding:15px}.card{padding:16px;border-radius:20px}.title{margin-top:21px}.tabs{border-radius:18px 18px 0 0}}@media(prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
 </style></head><body><div class="wrap"><header class="top"><div><div class="brand">GAMEHUB</div><div class="muted small">Играй вместе</div></div><div class="pill" id="online">Загрузка…</div></header>
-<section id="home"><div class="card hero"><div class="muted small">ТВОЯ ИГРОВАЯ ЭКОСИСТЕМА</div><h2>Во что сыграем?</h2><div class="muted">Случайная игра или конкретный режим — выбирай сам.</div><div class="spacer"></div><button style="width:100%" onclick="randomGame()">🎲 Найти случайную игру</button></div><div class="title">Выбрать игру</div><div class="grid"><button class="game" onclick="join('words')"><span class="emoji">🔤</span><b>Слова</b><small>Дуэли и словесные баталии</small></button><button class="game" onclick="join('capitals_world')"><span class="emoji">🌐</span><b>Столицы мира</b><small>Все регионы и континенты</small></button><button class="game" onclick="join('capitals_europe')"><span class="emoji">🇪🇺</span><b>Столицы Европы</b><small>Европейские страны</small></button><button class="game" onclick="join('capitals_africa')"><span class="emoji">🌍</span><b>Столицы Африки</b><small>Африканский континент</small></button><button class="game" onclick="join('cities_russia')"><span class="emoji">🏙️</span><b>Города России</b><small>Определи регион города</small></button><button class="game" onclick="join('cities_world')"><span class="emoji">🌎</span><b>Города мира</b><small>Определи страну города</small></button><button class="game" onclick="join('mafia')"><span class="emoji">🕵️</span><b>Мафия</b><small>Роли, ночь и голосование</small></button></div><div class="card"><div class="row"><b>Тренировка с ботом</b><span class="pill">соло</span></div><p class="muted small">Бот отвечает сразу. Выбери сложность и режим.</p><select id="botDifficulty" style="width:100%;margin-bottom:10px"><option value="easy">Лёгкий бот</option><option value="medium" selected>Средний бот</option><option value="hard">Сложный бот</option></select><div class="grid"><button class="secondary" onclick="solo('capitals_world')">🌐 Столицы мира</button><button class="secondary" onclick="solo('capitals_europe')">🇪🇺 Столицы Европы</button><button class="secondary" onclick="solo('capitals_africa')">🌍 Столицы Африки</button><button class="secondary" onclick="solo('cities_russia')">🏙️ Города России</button><button class="secondary" onclick="solo('cities_world')">🌎 Города мира</button></div></div><div class="card"><div class="row"><b>Активность платформы</b><span class="pill">сейчас</span></div><div class="row" style="margin-top:12px"><span class="muted">Слова · в очереди</span><b id="wq">—</b></div><div class="row" style="margin-top:8px"><span class="muted">Столицы · в очереди</span><b id="cq">—</b></div><div class="row" style="margin-top:8px"><span class="muted">Мафия · в очереди</span><b id="mq">—</b></div></div></section>
+<section id="home"><div class="card hero"><div class="muted small">ТВОЯ ИГРОВАЯ ЭКОСИСТЕМА</div><h2>Во что сыграем?</h2><div class="muted">Случайная игра или конкретный режим — выбирай сам.</div><div class="spacer"></div><button style="width:100%" onclick="randomGame()">🎲 Найти случайную игру</button></div><div class="title">Выбрать игру</div><div class="grid"><button class="game" onclick="join('words')"><span class="emoji">🔤</span><b>Слова</b><small>Дуэли и словесные баталии</small></button><button class="game" onclick="join('capitals_world')"><span class="emoji">🌐</span><b>Столицы мира</b><small>Все регионы и континенты</small></button><button class="game" onclick="join('capitals_europe')"><span class="emoji">🇪🇺</span><b>Столицы Европы</b><small>Европейские страны</small></button><button class="game" onclick="join('capitals_africa')"><span class="emoji">🌍</span><b>Столицы Африки</b><small>Африканский континент</small></button><button class="game" onclick="join('cities_russia')"><span class="emoji">🏙️</span><b>Города России</b><small>Определи регион города</small></button><button class="game" onclick="join('cities_world')"><span class="emoji">🌎</span><b>Города мира</b><small>Определи страну города</small></button><button class="game" onclick="join('mafia')"><span class="emoji">🕵️</span><b>Мафия</b><small>Роли, ночь и голосование</small></button></div><div class="card"><div class="row"><b>Играть с другом</b><span class="pill">комнаты</span></div><p class="muted small">Создай комнату и отправь шестизначный код другу. Он сможет подключиться из своего Telegram.</p><select id="roomGame" style="width:100%;margin-bottom:10px"><option value="words">🔤 Слова</option><option value="capitals_world">🌐 Столицы мира</option><option value="capitals_europe">🇪🇺 Столицы Европы</option><option value="capitals_africa">🌍 Столицы Африки</option><option value="cities_russia">🏙️ Города России</option><option value="cities_world">🌎 Города мира</option></select><button style="width:100%" onclick="createRoom()">Создать комнату</button><div class="divider"></div><div class="row"><input id="roomCodeInput" placeholder="Код друга" maxlength="6" style="text-transform:uppercase"><button onclick="joinRoom()">Войти</button></div><div id="roomNotice" class="notice hidden"></div></div><div class="card"><div class="row"><b>Тренировка с ботом</b><span class="pill">соло</span></div><p class="muted small">Бот отвечает сразу. Выбери сложность и режим.</p><select id="botDifficulty" style="width:100%;margin-bottom:10px"><option value="easy">Лёгкий бот</option><option value="medium" selected>Средний бот</option><option value="hard">Сложный бот</option></select><div class="grid"><button class="secondary" onclick="solo('capitals_world')">🌐 Столицы мира</button><button class="secondary" onclick="solo('capitals_europe')">🇪🇺 Столицы Европы</button><button class="secondary" onclick="solo('capitals_africa')">🌍 Столицы Африки</button><button class="secondary" onclick="solo('cities_russia')">🏙️ Города России</button><button class="secondary" onclick="solo('cities_world')">🌎 Города мира</button></div></div><div class="card"><div class="row"><b>Активность платформы</b><span class="pill">сейчас</span></div><div class="row" style="margin-top:12px"><span class="muted">Слова · в очереди</span><b id="wq">—</b></div><div class="row" style="margin-top:8px"><span class="muted">Столицы · в очереди</span><b id="cq">—</b></div><div class="row" style="margin-top:8px"><span class="muted">Мафия · в очереди</span><b id="mq">—</b></div></div></section>
 <section id="queue" class="hidden"><div class="card center"><div class="big" id="queueEmoji">🔎</div><h2 id="queueTitle">Ищем игроков</h2><p class="muted" id="queueText">Подбираем соперников…</p><div class="notice" id="queueNotice"></div><button class="secondary" onclick="leaveQueue()">Отменить поиск</button></div></section>
 <section id="match" class="hidden"><div class="row"><button class="secondary" onclick="goHome()">← В лобби</button><span class="pill" id="matchType">Матч</span></div><div id="matchContent"></div></section>
 <section id="profile" class="hidden"><div class="title">Профиль</div><div class="card"><div class="big" id="profileName">Игрок</div><div class="muted" id="profileId"></div><div class="grid" style="margin-top:15px"><div><div class="muted small">Уровень</div><div class="stat" id="level">1</div></div><div><div class="muted small">Опыт</div><div class="stat" id="xp">0</div></div><div><div class="muted small">Победы</div><div class="stat" id="wins">0</div></div><div><div class="muted small">Поражения</div><div class="stat" id="losses">0</div></div></div></div><div class="card"><b>Рейтинги</b><div class="row" style="margin-top:12px"><span>🔤 Слова</span><b id="wrating">1000</b></div><div class="row" style="margin-top:8px"><span>🌍 Столицы</span><b id="crating">1000</b></div><div class="row" style="margin-top:8px"><span>🕵️ Мафия</span><b id="mrating">1000</b></div></div></section>
@@ -1284,11 +1381,18 @@ function tab(id,el){if(poll){clearInterval(poll);poll=null}if(id!=='match')close
 async function loadMe(){try{let d=await api('/api/me');me=d.user;let p=d.profile;document.getElementById('profileName').textContent=me.name;document.getElementById('profileId').textContent='ID '+me.id;document.getElementById('level').textContent=Math.floor(p.xp/100)+1;document.getElementById('xp').textContent=p.xp;document.getElementById('wins').textContent=p.wins;document.getElementById('losses').textContent=p.losses;document.getElementById('wrating').textContent=p.words_rating;document.getElementById('mrating').textContent=p.mafia_rating;document.getElementById('crating').textContent=p.capitals_rating}catch(e){console.warn(e)}}
 async function loadLobby(){try{let d=await api('/api/lobby');document.getElementById('wq').textContent=d.words.queued;document.getElementById('mq').textContent=d.mafia.queued;document.getElementById('cq').textContent=d.capitals_world.queued;document.getElementById('online').textContent=(d.words.playing+Object.keys(d).filter(k=>k.startsWith('capitals_')||k.startsWith('cities_')).reduce((n,k)=>n+d[k].playing,0)+d.mafia.playing)+' в игре'}catch(e){document.getElementById('online').textContent='GAMEHUB'}}
 async function join(game){gameNow=game;show('queue');document.getElementById('queueTitle').textContent=game==='mafia'?'Собираем комнату Мафии':'Ищем соперника';document.getElementById('queueText').textContent=game==='mafia'?'Нужно от 5 до 8 игроков.':'Нужен ещё один игрок.';document.getElementById('queueNotice').textContent='';document.getElementById('queueEmoji').textContent=game==='words'?'🔤':game.startsWith('capitals_')||game.startsWith('cities_')?'🌍':'🕵️';try{let d=await api('/api/queue/join','POST',{game});if(d.status==='matched'){matchId=d.match_id;openMatch()}else{document.getElementById('queueNotice').textContent='В очереди: '+d.queued;poll=setInterval(checkQueue,1800)}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
+let roomPoll=null,currentRoomCode=null;
+function stopRoomPoll(){if(roomPoll){clearInterval(roomPoll);roomPoll=null}}
+async function createRoom(){stopRoomPoll();const game=document.getElementById('roomGame').value;const notice=document.getElementById('roomNotice');notice.classList.remove('hidden');notice.textContent='Создаём комнату…';try{const d=await api('/api/rooms/create','POST',{game});currentRoomCode=d.code;notice.innerHTML='Код комнаты: <b style="font-size:24px;letter-spacing:4px">'+esc(d.code)+'</b><br>Отправь его другу. Ждём подключения…<br><button class="secondary" onclick="copyRoomCode()">Копировать код</button> <button class="secondary" onclick="cancelRoom()">Закрыть комнату</button>';roomPoll=setInterval(checkRoom,2000)}catch(e){notice.textContent=e.message}}
+async function copyRoomCode(){if(!currentRoomCode)return;try{await navigator.clipboard.writeText(currentRoomCode);document.getElementById('roomNotice').insertAdjacentText('beforeend',' · Скопировано')}catch(e){document.getElementById('roomNotice').insertAdjacentText('beforeend',' · Выдели код и скопируй вручную')}}
+async function joinRoom(){stopRoomPoll();const code=document.getElementById('roomCodeInput').value.trim().toUpperCase();const notice=document.getElementById('roomNotice');notice.classList.remove('hidden');notice.textContent='Подключаемся…';try{const d=await api('/api/rooms/join','POST',{code});currentRoomCode=null;matchId=d.match_id;gameNow=d.game;openMatch()}catch(e){notice.textContent=e.message}}
+async function checkRoom(){if(!currentRoomCode)return;try{const d=await api('/api/rooms/'+currentRoomCode);if(d.status==='started'&&d.match_id){stopRoomPoll();currentRoomCode=null;matchId=d.match_id;gameNow=d.game;openMatch()}else if(d.status!=='waiting'){stopRoomPoll();document.getElementById('roomNotice').textContent='Комната больше недоступна'}}catch(e){stopRoomPoll();document.getElementById('roomNotice').textContent=e.message}}
+async function cancelRoom(){if(!currentRoomCode)return;try{await api('/api/rooms/'+currentRoomCode+'/cancel','POST');stopRoomPoll();currentRoomCode=null;document.getElementById('roomNotice').textContent='Комната закрыта'}catch(e){document.getElementById('roomNotice').textContent=e.message}}
 async function solo(game){show('queue');document.getElementById('queueTitle').textContent='Готовим игру с ботом';document.getElementById('queueText').textContent='Соперник уже здесь — начинаем';document.getElementById('queueNotice').textContent='';try{const d=await api('/api/solo/start','POST',{game,difficulty:document.getElementById('botDifficulty')?.value||'medium'});matchId=d.match_id;gameNow=d.game;openMatch()}catch(e){document.getElementById('queueNotice').textContent=e.message}}
 async function randomGame(){show('queue');document.getElementById('queueTitle').textContent='Подбираем игру';document.getElementById('queueText').textContent='Ищем наиболее подходящую активную очередь…';try{let d=await api('/api/queue/random','POST');gameNow=d.game;if(d.status==='matched'){matchId=d.match_id;openMatch()}else{document.getElementById('queueNotice').textContent='Подбираем: '+(d.game==='words'?'Слова':d.game==='capitals'?'Столицы':'Мафия');poll=setInterval(checkQueue,1800)}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
 async function checkQueue(){try{await loadLobby();let d=await api('/api/queue/status');if(d.status==='matched'){clearInterval(poll);poll=null;matchId=d.match_id;openMatch()}else if(d.status==='searching'){document.getElementById('queueNotice').textContent='В очереди: '+d.queued}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
 async function leaveQueue(){if(poll)clearInterval(poll);poll=null;try{await api('/api/queue/leave','POST')}catch(e){}goHome()}
-function goHome(){if(poll)clearInterval(poll);poll=null;closeMatchSocket();matchId=null;show('home');document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));document.querySelector('[data-tab="home"]').classList.add('active');loadLobby()}
+function goHome(){if(poll)clearInterval(poll);poll=null;stopRoomPoll();closeMatchSocket();matchId=null;show('home');document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));document.querySelector('[data-tab="home"]').classList.add('active');loadLobby()}
 let matchSocket=null,lastMatchUpdate=0,reconnectTimer=null,socketPingTimer=null;
 function closeMatchSocket(){if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}if(socketPingTimer){clearInterval(socketPingTimer);socketPingTimer=null}if(matchSocket){const old=matchSocket;matchSocket=null;try{old.close()}catch(e){}}}
 function connectMatchSocket(){if(!matchId)return;closeMatchSocket();const socketForMatch=matchId;const scheme=location.protocol==='https:'?'wss:':'ws:';const ws=new WebSocket(scheme+'//'+location.host+'/ws/match/'+socketForMatch);matchSocket=ws;ws.addEventListener('open',()=>{if(matchSocket!==ws)return;ws.send(JSON.stringify({init_data:telegramInitData()}));socketPingTimer=setInterval(()=>{if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'ping'}))},20000)});ws.addEventListener('message',ev=>{try{const d=JSON.parse(ev.data);if(d.type==='state'&&matchSocket===ws&&matchId===socketForMatch){lastMatchUpdate=d.updated_at||lastMatchUpdate;renderMatch(d);if(d.status==='finished'&&poll){clearInterval(poll);poll=null}}}catch(e){console.warn('Realtime message error',e)}});ws.addEventListener('close',()=>{if(matchSocket===ws){matchSocket=null;if(socketPingTimer){clearInterval(socketPingTimer);socketPingTimer=null}}if(matchId===socketForMatch&&document.getElementById('match')&&!document.getElementById('match').classList.contains('hidden')){reconnectTimer=setTimeout(()=>{reconnectTimer=null;if(matchId===socketForMatch)connectMatchSocket()},2000)}})}
