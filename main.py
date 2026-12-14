@@ -26,7 +26,7 @@ from urllib.parse import parse_qsl
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import Message, WebAppInfo, InlineKeyboardMarkup, InlineKeyboardButton
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 import uvicorn
@@ -53,6 +53,79 @@ TURN_SECONDS = 45
 app = FastAPI(title="GAMEHUB", version="1.0.0")
 bot: Bot | None = None
 dp = Dispatcher()
+
+# Active realtime connections are scoped to one application process.
+match_sockets: dict[str, dict[int, set[WebSocket]]] = {}
+match_sockets_lock = asyncio.Lock()
+
+
+async def broadcast_match(match_id: str) -> None:
+    with closing(db()) as con:
+        row = con.execute("SELECT * FROM matches WHERE id=?", (match_id,)).fetchone()
+        if not row:
+            return
+        state = json.loads(row["state"])
+        status = row["status"]
+        updated_at = row["updated_at"]
+    async with match_sockets_lock:
+        recipients = [(uid, ws) for uid, sockets in match_sockets.get(match_id, {}).items() for ws in list(sockets)]
+    stale = []
+    for uid, ws in recipients:
+        try:
+            await ws.send_json({"type": "state", "id": match_id, "game": row["game"],
+                                "status": status, "updated_at": updated_at,
+                                "state": public_match_state(state, uid, row["game"])})
+        except Exception:
+            stale.append((uid, ws))
+    if stale:
+        async with match_sockets_lock:
+            for uid, ws in stale:
+                match_sockets.get(match_id, {}).get(uid, set()).discard(ws)
+
+
+@app.websocket("/ws/match/{match_id}")
+async def match_websocket(websocket: WebSocket, match_id: str):
+    await websocket.accept()
+    uid = None
+    try:
+        # Browser WebSocket cannot set custom headers; authenticate as the first frame.
+        auth = await asyncio.wait_for(websocket.receive_json(), timeout=10)
+        user = await current_user(str(auth.get("init_data") or ""))
+        uid = user["id"]
+        with closing(db()) as con:
+            row = con.execute(
+                "SELECT m.* FROM matches m JOIN match_players p ON p.match_id=m.id WHERE m.id=? AND p.user_id=?",
+                (match_id, uid)
+            ).fetchone()
+        if not row:
+            await websocket.close(code=1008, reason="match access denied")
+            return
+        async with match_sockets_lock:
+            match_sockets.setdefault(match_id, {}).setdefault(uid, set()).add(websocket)
+        state = json.loads(row["state"])
+        await websocket.send_json({"type": "state", "id": match_id, "game": row["game"],
+                                   "status": row["status"], "updated_at": row["updated_at"],
+                                   "state": public_match_state(state, uid, row["game"])})
+        while True:
+            message = await websocket.receive_json()
+            if message.get("type") == "ping":
+                await websocket.send_json({"type": "pong"})
+    except (WebSocketDisconnect, asyncio.TimeoutError):
+        pass
+    except Exception as exc:
+        log.info("WebSocket closed for match %s: %s", match_id, type(exc).__name__)
+        try:
+            await websocket.close(code=1008)
+        except Exception:
+            pass
+    finally:
+        if uid is not None:
+            async with match_sockets_lock:
+                match_sockets.get(match_id, {}).get(uid, set()).discard(websocket)
+                if not match_sockets.get(match_id, {}).get(uid):
+                    match_sockets.get(match_id, {}).pop(uid, None)
+                if not match_sockets.get(match_id):
+                    match_sockets.pop(match_id, None)
 
 # ----------------------------- Database ------------------------------------
 def db() -> sqlite3.Connection:
@@ -516,7 +589,7 @@ async def api_match(match_id: str, x_telegram_init_data: str | None = Header(def
             con.commit()
             row = con.execute("SELECT * FROM matches WHERE id=?", (match_id,)).fetchone()
             state = json.loads(row["state"])
-        return {"id": match_id, "game": row["game"], "status": row["status"], "state": public_match_state(state, user["id"], row["game"])}
+        return {"id": match_id, "game": row["game"], "status": row["status"], "updated_at": row["updated_at"], "state": public_match_state(state, user["id"], row["game"])}
 
 
 @app.post("/api/match/{match_id}/action")
@@ -591,6 +664,7 @@ async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_ini
         con.commit()
         updated = con.execute("SELECT * FROM matches WHERE id=?", (match_id,)).fetchone()
         state = json.loads(updated["state"])
+        await broadcast_match(match_id)
         return {"ok": True, "status": updated["status"], "state": public_match_state(state, user["id"], updated["game"])}
 
 # -------------------------- Telegram bot -----------------------------------
@@ -890,16 +964,19 @@ const headers=()=>{const initData=telegramInitData();return {'Content-Type':'app
 function telegramDiagnostics(){const webApp=window.Telegram?.WebApp;return 'Диагностика: Telegram='+Boolean(window.Telegram)+', WebApp='+Boolean(webApp)+', версия='+(webApp?.version||'нет')+', платформа='+(webApp?.platform||'нет')+', initData длина='+telegramInitData().length+', user=' + Boolean(webApp?.initDataUnsafe?.user)+'.';}
 async function api(path,method='GET',body=null){const initData=telegramInitData();if(!initData&&!location.hostname.includes('localhost')&&!location.hostname.includes('127.0.0.1'))throw Error('Telegram не передал данные авторизации. '+telegramDiagnostics()+' Закройте окно приложения полностью и откройте заново кнопкой в личном чате бота.');let r=await fetch(path,{method,headers:headers(),body:body?JSON.stringify(body):null});let d=await r.json();if(!r.ok)throw Error(d.detail||'Ошибка');return d}
 function show(id){['home','queue','match','profile','friends'].forEach(x=>document.getElementById(x).classList.toggle('hidden',x!==id));}
-function tab(id,el){if(poll){clearInterval(poll);poll=null}show(id);document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));el?.classList.add('active');if(id==='profile')loadMe()}
+function tab(id,el){if(poll){clearInterval(poll);poll=null}if(id!=='match')closeMatchSocket();show(id);document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));el?.classList.add('active');if(id==='profile')loadMe()}
 async function loadMe(){try{let d=await api('/api/me');me=d.user;let p=d.profile;document.getElementById('profileName').textContent=me.name;document.getElementById('profileId').textContent='ID '+me.id;document.getElementById('level').textContent=Math.floor(p.xp/100)+1;document.getElementById('xp').textContent=p.xp;document.getElementById('wins').textContent=p.wins;document.getElementById('losses').textContent=p.losses;document.getElementById('wrating').textContent=p.words_rating;document.getElementById('mrating').textContent=p.mafia_rating}catch(e){console.warn(e)}}
 async function loadLobby(){try{let d=await api('/api/lobby');document.getElementById('wq').textContent=d.words.queued;document.getElementById('mq').textContent=d.mafia.queued;document.getElementById('online').textContent=(d.words.playing+d.mafia.playing)+' в игре'}catch(e){document.getElementById('online').textContent='GAMEHUB'}}
 async function join(game){gameNow=game;show('queue');document.getElementById('queueTitle').textContent=game==='words'?'Ищем соперника':'Собираем комнату Мафии';document.getElementById('queueText').textContent=game==='words'?'Нужен ещё один игрок.':'Нужно от 5 до 8 игроков.';document.getElementById('queueEmoji').textContent=game==='words'?'🔤':'🕵️';try{let d=await api('/api/queue/join','POST',{game});if(d.status==='matched'){matchId=d.match_id;openMatch()}else{document.getElementById('queueNotice').textContent='В очереди: '+d.queued;poll=setInterval(checkQueue,1800)}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
 async function randomGame(){show('queue');document.getElementById('queueTitle').textContent='Подбираем игру';document.getElementById('queueText').textContent='Ищем наиболее подходящую активную очередь…';try{let d=await api('/api/queue/random','POST');gameNow=d.game;if(d.status==='matched'){matchId=d.match_id;openMatch()}else{document.getElementById('queueNotice').textContent='Подбираем: '+(d.game==='words'?'Слова':'Мафия');poll=setInterval(checkQueue,1800)}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
 async function checkQueue(){try{await loadLobby();let d=await api('/api/queue/status');if(d.status==='matched'){clearInterval(poll);poll=null;matchId=d.match_id;openMatch()}else if(d.status==='searching'){document.getElementById('queueNotice').textContent='В очереди: '+d.queued}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
 async function leaveQueue(){if(poll)clearInterval(poll);poll=null;try{await api('/api/queue/leave','POST')}catch(e){}goHome()}
-function goHome(){if(poll)clearInterval(poll);poll=null;show('home');document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));document.querySelector('[data-tab="home"]').classList.add('active');loadLobby()}
-async function openMatch(){show('match');document.getElementById('matchContent').innerHTML='<div class="card center">Загружаем матч…</div>';await refreshMatch();if(poll)clearInterval(poll);poll=setInterval(refreshMatch,1400)}
-async function refreshMatch(){try{let d=await api('/api/match/'+matchId);renderMatch(d);if(d.status==='finished'&&poll){clearInterval(poll);poll=null}}catch(e){document.getElementById('matchContent').innerHTML='<div class="card">'+esc(e.message)+'</div>'}}
+function goHome(){if(poll)clearInterval(poll);poll=null;closeMatchSocket();matchId=null;show('home');document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));document.querySelector('[data-tab="home"]').classList.add('active');loadLobby()}
+let matchSocket=null,lastMatchUpdate=0;
+function closeMatchSocket(){if(matchSocket){try{matchSocket.close()}catch(e){}matchSocket=null}}
+function connectMatchSocket(){closeMatchSocket();const scheme=location.protocol==='https:'?'wss:':'ws:';matchSocket=new WebSocket(scheme+'//'+location.host+'/ws/match/'+matchId);matchSocket.addEventListener('open',()=>{matchSocket.send(JSON.stringify({init_data:telegramInitData()}));});matchSocket.addEventListener('message',ev=>{try{const d=JSON.parse(ev.data);if(d.type==='state'){lastMatchUpdate=d.updated_at||lastMatchUpdate;renderMatch(d);if(d.status==='finished'&&poll){clearInterval(poll);poll=null}}}catch(e){console.warn('Realtime message error',e)}});matchSocket.addEventListener('close',()=>{if(matchId&&document.getElementById('match')&&!document.getElementById('match').classList.contains('hidden')){setTimeout(()=>{if(matchId)connectMatchSocket()},2000)}})}
+async function openMatch(){show('match');document.getElementById('matchContent').innerHTML='<div class="card center">Подключаемся к игре…</div>';await refreshMatch();connectMatchSocket();if(poll)clearInterval(poll);poll=setInterval(refreshMatch,5000)}
+async function refreshMatch(){try{let d=await api('/api/match/'+matchId);if(!d.updated_at||d.updated_at!==lastMatchUpdate){lastMatchUpdate=d.updated_at||lastMatchUpdate;renderMatch(d)}if(d.status==='finished'&&poll){clearInterval(poll);poll=null}}catch(e){if(!matchSocket||matchSocket.readyState!==WebSocket.OPEN)document.getElementById('matchContent').innerHTML='<div class="card">'+esc(e.message)+'</div>'}}
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function renderMatch(d){gameNow=d.game;document.getElementById('matchType').textContent=d.game==='words'?'🔤 Слова':'🕵️ Мафия';let s=d.state,el=document.getElementById('matchContent');const active=document.activeElement;const typing=active&&active.id==='wordInput';const savedWord=typing?active.value:null;const savedStart=typing?active.selectionStart:null;const savedEnd=typing?active.selectionEnd:null;let mine=false;if(d.game==='words'){let turn=s.players[s.turn];mine=turn===s.me;el.innerHTML=`<div class="card"><div class="muted small">РАУНД ${s.round} / 12</div><div class="word">${esc(s.word.toUpperCase())}</div><div class="muted">Следующая буква: <b>${esc(nextLetterJS(s.word))}</b></div><div class="notice">${mine?'Ваш ход!':'Ходит '+esc(s.player_names[String(turn)]||'соперник')}</div>${mine&&!s.finished?`<div class="inputrow"><input id="wordInput" placeholder="Введите слово" maxlength="30"><button onclick="sendWord()">Ответить</button></div>`:''}</div><div class="card"><b>История</b><div class="log">${(s.history||[]).slice(-8).map(x=>esc(x.name)+': <b>'+esc(x.word.toUpperCase())+'</b>').join('<br>')||'Пока нет ходов'}</div></div><div class="card"><b>Счёт</b>${s.players.map(id=>`<div class="player"><span>${esc(s.player_names[String(id)]||id)} ${id===s.me?'(вы)':''}</span><b>${s.scores[String(id)]||0}</b></div>`).join('')}</div>${s.finished?`<div class="card center"><h2>${s.winner===s.me?'🏆 Вы победили!':'Матч завершён'}</h2><button onclick="goHome()">В лобби</button></div>`:''}`}
 else{let players=s.players_view||[],myAlive=players.find(x=>x.id===s.me)?.alive,role=s.my_role;let action='';if(!s.finished&&myAlive){if(s.phase==='day'){action=`<div class="title">Дневное голосование</div><div class="grid">${players.filter(x=>x.alive&&x.id!==s.me).map(x=>`<button class="secondary" onclick="mafiaAction('vote',${x.id})">Голос: ${esc(x.name)}</button>`).join('')}</div>`}else if(role==='мафия'||role==='доктор'||role==='детектив'){let a=role==='мафия'?'kill':role==='доктор'?'heal':'investigate';action=`<div class="title">Ночное действие: ${esc(role)}</div><div class="grid">${players.filter(x=>x.alive&&(x.id!==s.me||role==='доктор')).map(x=>`<button class="secondary" onclick="mafiaAction('${a}',${x.id})">${role==='мафия'?'Устранить':role==='доктор'?'Защитить':'Проверить'}: ${esc(x.name)}</button>`).join('')}</div>`}}el.innerHTML=`<div class="card"><div class="muted small">ДЕНЬ ${s.round}</div><div class="word">${s.finished?'Игра окончена':s.phase==='night'?'🌙 Ночь':'☀️ День'}</div><div>Ваша роль: <b>${esc(role||'—')}</b></div><div class="notice">${myAlive?'Вы в игре':'Вы выбыли'}</div>${s.private_result?`<div class="card">🔎 ${esc(s.private_result)}</div>`:''}${action}</div><div class="card"><b>Игроки</b>${players.map(p=>`<div class="player"><span>${esc(p.name)} ${p.id===s.me?'(вы)':''}</span><span class="pill">${p.alive?'В игре':(p.role||'Выбыл')}</span></div>`).join('')}</div><div class="card"><b>События</b><div class="log">${(s.log||[]).slice(-10).map(esc).join('<br>')}</div></div>${s.finished?`<div class="card center"><h2>${s.winner===s.me?'🏆 Победа!':'Матч завершён'}</h2><button onclick="goHome()">В лобби</button></div>`:''}`}
