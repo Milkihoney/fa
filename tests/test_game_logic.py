@@ -30,7 +30,7 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
             "query_id": "AAExample",
             "user": json.dumps(user or {"id": 812345, "first_name": "Тест"}, ensure_ascii=False, separators=(",", ":")),
         }
-        check = "\\n".join(f"{key}={value}" for key, value in sorted(params.items()))
+        check = "\n".join(f"{key}={value}" for key, value in sorted(params.items()))
         secret = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
         params["hash"] = hmac.new(secret, check.encode("utf-8"), hashlib.sha256).hexdigest()
         return urlencode(params)
