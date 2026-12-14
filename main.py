@@ -1,0 +1,911 @@
+"""GAMEHUB — single-file Telegram game platform.
+
+Run: python main.py
+Required env: BOT_TOKEN, PUBLIC_URL, TELEGRAM_BOT_USERNAME
+Optional: DATABASE_PATH, DEV_MODE
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import html
+import json
+import logging
+import os
+import random
+import re
+import secrets
+import sqlite3
+import time
+import uuid
+from contextlib import closing
+from typing import Any
+from urllib.parse import parse_qsl
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command, CommandStart
+from aiogram.types import Message, WebAppInfo, InlineKeyboardMarkup, InlineKeyboardButton
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+import uvicorn
+
+try:
+    from wordfreq import zipf_frequency
+except Exception:
+    zipf_frequency = None
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("gamehub")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8000").rstrip("/")
+BOT_USERNAME = os.getenv("TELEGRAM_BOT_USERNAME", "")
+DATABASE_PATH = os.getenv("DATABASE_PATH", "gamehub.sqlite3")
+DEV_MODE = os.getenv("DEV_MODE", "false").lower() == "true"
+MIN_MAFIA_PLAYERS = 5
+MAX_MAFIA_PLAYERS = 8
+TURN_SECONDS = 45
+
+app = FastAPI(title="GAMEHUB", version="1.0.0")
+bot: Bot | None = None
+dp = Dispatcher()
+
+# ----------------------------- Database ------------------------------------
+def db() -> sqlite3.Connection:
+    con = sqlite3.connect(DATABASE_PATH, timeout=15)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA foreign_keys=ON")
+    return con
+
+
+def init_db() -> None:
+    with closing(db()) as con:
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL, username TEXT DEFAULT '',
+            xp INTEGER NOT NULL DEFAULT 0, words_rating INTEGER NOT NULL DEFAULT 1000,
+            mafia_rating INTEGER NOT NULL DEFAULT 1000, wins INTEGER NOT NULL DEFAULT 0,
+            losses INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS queues (
+            game TEXT NOT NULL, user_id INTEGER NOT NULL UNIQUE, joined_at REAL NOT NULL,
+            PRIMARY KEY(game,user_id), FOREIGN KEY(user_id) REFERENCES users(id)
+        );
+        CREATE TABLE IF NOT EXISTS matches (
+            id TEXT PRIMARY KEY, game TEXT NOT NULL, status TEXT NOT NULL,
+            state TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS match_players (
+            match_id TEXT NOT NULL, user_id INTEGER NOT NULL, seat INTEGER NOT NULL,
+            PRIMARY KEY(match_id,user_id), FOREIGN KEY(match_id) REFERENCES matches(id),
+            FOREIGN KEY(user_id) REFERENCES users(id)
+        );
+        CREATE TABLE IF NOT EXISTS chat_games (
+            chat_id INTEGER PRIMARY KEY, game TEXT NOT NULL, state TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS local_mafia_players (
+            chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, name TEXT NOT NULL,
+            role TEXT DEFAULT '', alive INTEGER DEFAULT 1,
+            PRIMARY KEY(chat_id,user_id)
+        );
+        """)
+        con.commit()
+
+
+def ensure_user(user_id: int, name: str, username: str = "") -> None:
+    with closing(db()) as con:
+        con.execute("""INSERT INTO users(id,name,username,created_at) VALUES(?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name, username=excluded.username""",
+        (user_id, name[:80], username[:80], time.time()))
+        con.commit()
+
+
+def get_user(user_id: int) -> dict[str, Any]:
+    with closing(db()) as con:
+        row = con.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Профиль не найден")
+    return dict(row)
+
+
+def update_user_result(user_id: int, won: bool, game: str) -> None:
+    rating_col = "words_rating" if game == "words" else "mafia_rating"
+    with closing(db()) as con:
+        con.execute(f"UPDATE users SET xp=xp+?, wins=wins+?, losses=losses+?, {rating_col}={rating_col}+? WHERE id=?",
+                    (30 if won else 10, 1 if won else 0, 0 if won else 1, 18 if won else -8, user_id))
+        con.commit()
+
+# -------------------------- Telegram auth ----------------------------------
+def verify_init_data(init_data: str) -> dict[str, Any]:
+    if DEV_MODE and not init_data:
+        return {"id": 900000001, "first_name": "Demo", "username": "demo"}
+    if not BOT_TOKEN or not init_data:
+        raise HTTPException(401, "Откройте приложение через Telegram")
+    try:
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        received_hash = pairs.pop("hash")
+        auth_date = int(pairs.get("auth_date", "0"))
+        if abs(time.time() - auth_date) > 86400:
+            raise ValueError("expired")
+        data_check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        calculated = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calculated, received_hash):
+            raise ValueError("bad hash")
+        user = json.loads(pairs["user"])
+        return user
+    except Exception:
+        raise HTTPException(401, "Не удалось проверить авторизацию Telegram")
+
+
+async def current_user(x_telegram_init_data: str | None, x_demo_user: str | None = None) -> dict[str, Any]:
+    if DEV_MODE and x_demo_user:
+        uid = int(x_demo_user)
+        user = {"id": uid, "first_name": f"Игрок {uid % 1000}", "username": "demo"}
+    else:
+        user = verify_init_data(x_telegram_init_data or "")
+    uid = int(user["id"])
+    name = user.get("first_name", "Игрок")
+    if user.get("last_name"):
+        name += " " + user["last_name"]
+    ensure_user(uid, name, user.get("username", ""))
+    return {"id": uid, "name": name, "username": user.get("username", "")}
+
+# ---------------------------- Word engine ----------------------------------
+SEED_WORDS = ["КОМЕТА", "РАДУГА", "МАШИНА", "КНИГА", "СОБАКА", "МОРЕ", "ЛАМПА"]
+FALLBACK_WORDS = set(("абажур автобус автор акула апельсин арбуз бабочка банан берег береза билет бинокль "
+"бобр бумага велосипед ветер вечер вишня волк ворона город гора гриб груша дерево дождь дорога "
+"дружба ёж животное журнал забор завод задача звезда зебра земля зеркало зима зонт игра игла "
+"изба история кабан кабина капуста карандаш картина карта кастрюля кот кошка корабль корова "
+"корона космос кровать кролик крыша курица лампа ласточка лев лес лимон лиса лодка лошадь магазин "
+"майка мак малина машина медведь мел море мост мышь мяч народ нос нога облако огонь огурец "
+"окно олень орех остров осень пальто пар парта песок песня петух пила письмо планета платье "
+"площадь подушка поезд поле полка помидор порт портрет посуда праздник пруд птица пчела работа "
+"рак ракета река робот роза рыба рынок сахар самолет сапог светофор сердце сирень слово собака "
+"солнце сосна столица стена стол страна сумка сыр табурет телефон тигр тетрадь торт трава трамвай "
+"туман тыква улица урок утка учитель фабрика флаг фонарь футбол хвост хлеб цвет цветок цепь чай "
+"человек чемодан черепаха черника часы чайник шар школа шоколад шоссе щука экран электричество "
+"яблоко ягода якорь яма ящерица" ).split())
+
+
+def normalize_word(word: str) -> str:
+    return re.sub(r"[^а-яё]", "", word.lower().replace("ё", "е"))
+
+
+def valid_word(word: str) -> bool:
+    w = normalize_word(word)
+    if len(w) < 2:
+        return False
+    if zipf_frequency:
+        try:
+            return zipf_frequency(w, "ru") >= 2.0
+        except Exception:
+            pass
+    return w in FALLBACK_WORDS
+
+
+def next_letter(word: str) -> str:
+    for ch in reversed(normalize_word(word)):
+        if ch not in "ьъы":
+            return ch.upper()
+    return "А"
+
+
+def new_words_state(player_ids: list[int]) -> dict[str, Any]:
+    first = random.choice(SEED_WORDS)
+    return {"players": player_ids, "round": 1, "turn": 0, "word": first,
+            "used": [normalize_word(first)], "scores": {str(x): 0 for x in player_ids},
+            "history": [], "deadline": time.time() + TURN_SECONDS, "finished": False,
+            "winner": None, "last_message": "Начальное слово"}
+
+# --------------------------- Matchmaking -----------------------------------
+def create_match(con: sqlite3.Connection, game: str, players: list[int]) -> str:
+    mid = uuid.uuid4().hex[:12]
+    if game == "words":
+        state = new_words_state(players)
+    else:
+        state = new_mafia_state(players)
+    now = time.time()
+    con.execute("INSERT INTO matches(id,game,status,state,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                (mid, game, "active", json.dumps(state, ensure_ascii=False), now, now))
+    for seat, uid in enumerate(players):
+        con.execute("INSERT INTO match_players(match_id,user_id,seat) VALUES(?,?,?)", (mid, uid, seat))
+    return mid
+
+
+def new_mafia_state(players: list[int]) -> dict[str, Any]:
+    ids = players[:]
+    random.shuffle(ids)
+    roles = {str(uid): "мирный" for uid in ids}
+    roles[str(ids[0])] = "мафия"
+    roles[str(ids[1])] = "доктор"
+    roles[str(ids[2])] = "детектив"
+    return {"players": players, "roles": roles, "alive": players[:], "phase": "night", "round": 1,
+            "night": {}, "votes": {}, "log": ["Игра началась. Наступает первая ночь."],
+            "deadline": time.time() + 60, "finished": False, "winner": None}
+
+
+def maybe_make_matches(con: sqlite3.Connection, game: str) -> None:
+    rows = con.execute("SELECT user_id,joined_at FROM queues WHERE game=? ORDER BY joined_at", (game,)).fetchall()
+    if game == "words":
+        size = 2
+        while len(rows) >= size:
+            chosen = [int(r["user_id"]) for r in rows[:size]]
+            for uid in chosen:
+                con.execute("DELETE FROM queues WHERE game=? AND user_id=?", (game, uid))
+            create_match(con, game, chosen)
+            rows = rows[size:]
+    else:
+        while len(rows) >= MIN_MAFIA_PLAYERS:
+            oldest = float(rows[0]["joined_at"])
+            if len(rows) < MAX_MAFIA_PLAYERS and time.time() - oldest < 12:
+                break
+            chosen = [int(r["user_id"]) for r in rows[:MAX_MAFIA_PLAYERS]]
+            if len(chosen) < MIN_MAFIA_PLAYERS:
+                break
+            for uid in chosen:
+                con.execute("DELETE FROM queues WHERE game=? AND user_id=?", (game, uid))
+            create_match(con, game, chosen)
+            rows = rows[len(chosen):]
+
+
+def active_match_for(con: sqlite3.Connection, uid: int, game: str | None = None):
+    q = "SELECT m.* FROM matches m JOIN match_players p ON p.match_id=m.id WHERE p.user_id=? AND m.status='active'"
+    args: list[Any] = [uid]
+    if game:
+        q += " AND m.game=?"
+        args.append(game)
+    q += " ORDER BY m.created_at DESC LIMIT 1"
+    return con.execute(q, args).fetchone()
+
+# ----------------------------- Match logic ---------------------------------
+def finish_match(con: sqlite3.Connection, row: sqlite3.Row, state: dict[str, Any], winner: int | None):
+    state["finished"] = True
+    state["winner"] = winner
+    state["deadline"] = None
+    con.execute("UPDATE matches SET status='finished',state=?,updated_at=? WHERE id=?",
+                (json.dumps(state, ensure_ascii=False), time.time(), row["id"]))
+    rating_col = "words_rating" if row["game"] == "words" else "mafia_rating"
+    for uid in state.get("players", []):
+        won = int(uid) == winner
+        con.execute(f"UPDATE users SET xp=xp+?, wins=wins+?, losses=losses+?, {rating_col}={rating_col}+? WHERE id=?",
+                    (30 if won else 10, 1 if won else 0, 0 if won else 1, 18 if won else -8, int(uid)))
+
+
+def resolve_mafia(con: sqlite3.Connection, row: sqlite3.Row, state: dict[str, Any]):
+    alive = state["alive"]
+    roles = state["roles"]
+    if state["phase"] == "night":
+        actions = state.get("night", {})
+        mafia_target = actions.get("kill")
+        doctor_target = actions.get("heal")
+        detective_target = actions.get("investigate")
+        if mafia_target and mafia_target != doctor_target and mafia_target in alive:
+            alive.remove(mafia_target)
+            state["log"].append(f"Ночью погиб игрок {mafia_target}.")
+        else:
+            state["log"].append("Ночь прошла без потерь.")
+        if detective_target and detective_target in roles:
+            detective_id = next((int(uid) for uid, role in roles.items() if role == "детектив"), None)
+            if detective_id is not None:
+                state.setdefault("private_results", {})[str(detective_id)] = (
+                    f"Проверка: игрок {detective_target} — " + roles[str(detective_target)]
+                )
+        mafia_alive = sum(1 for x in alive if roles[str(x)] == "мафия")
+        town_alive = len(alive) - mafia_alive
+        if mafia_alive == 0:
+            finish_match(con, row, state, next((x for x in state["players"] if roles[str(x)] != "мафия"), None))
+            return
+        if mafia_alive >= town_alive:
+            finish_match(con, row, state, next((x for x in state["players"] if roles[str(x)] == "мафия"), None))
+            return
+        state["phase"] = "day"
+        state["votes"] = {}
+        state["deadline"] = time.time() + 60
+        state["log"].append("Наступил день. Обсудите и проголосуйте.")
+    else:
+        votes = state.get("votes", {})
+        counts: dict[str, int] = {}
+        for target in votes.values():
+            counts[str(target)] = counts.get(str(target), 0) + 1
+        if counts:
+            highest = max(counts.values())
+            leaders = [int(k) for k, v in counts.items() if v == highest]
+            if len(leaders) == 1 and leaders[0] in alive:
+                eliminated = leaders[0]
+                alive.remove(eliminated)
+                state["log"].append(f"Голосованием исключён игрок {eliminated}.")
+            else:
+                state["log"].append("Голоса разделились. Никто не исключён.")
+        else:
+            state["log"].append("Голосование пропущено.")
+        mafia_alive = sum(1 for x in alive if roles[str(x)] == "мафия")
+        town_alive = len(alive) - mafia_alive
+        if mafia_alive == 0:
+            finish_match(con, row, state, next((x for x in state["players"] if roles[str(x)] != "мафия"), None))
+            return
+        if mafia_alive >= town_alive:
+            finish_match(con, row, state, next((x for x in state["players"] if roles[str(x)] == "мафия"), None))
+            return
+        state["phase"] = "night"
+        state["round"] += 1
+        state["night"] = {}
+        state["deadline"] = time.time() + 60
+        state["log"].append("Наступила ночь. Роли выполняют свои действия.")
+
+
+def public_match_state(state: dict[str, Any], uid: int, game: str) -> dict[str, Any]:
+    result = dict(state)
+    result["me"] = uid
+    if game == "mafia":
+        role = state["roles"].get(str(uid), "")
+        result["my_role"] = role
+        result["private_result"] = state.get("private_results", {}).get(str(uid))
+        result["players_view"] = [{"id": x, "name": user_name(x), "alive": x in state["alive"],
+                                   "role": state["roles"].get(str(x)) if state["finished"] or x == uid or x not in state["alive"] else None}
+                                  for x in state["players"]]
+        result.pop("roles", None)
+        result.pop("night", None)
+        result.pop("votes", None)
+        result.pop("private_results", None)
+    else:
+        result["player_names"] = {str(x): user_name(x) for x in state["players"]}
+    return result
+
+
+def user_name(uid: int) -> str:
+    with closing(db()) as con:
+        row = con.execute("SELECT name FROM users WHERE id=?", (uid,)).fetchone()
+    return row["name"] if row else f"Игрок {uid}"
+
+# ------------------------------ API ----------------------------------------
+class QueueRequest(BaseModel):
+    game: str
+
+class ActionRequest(BaseModel):
+    action: str
+    value: str | int | None = None
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "service": "gamehub"}
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return HTMLResponse(HTML)
+
+
+@app.get("/api/me")
+async def api_me(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+    user = await current_user(x_telegram_init_data, x_demo_user)
+    profile = get_user(user["id"])
+    return {"user": user, "profile": profile}
+
+
+@app.get("/api/lobby")
+async def api_lobby(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+    await current_user(x_telegram_init_data, x_demo_user)
+    with closing(db()) as con:
+        counts = {}
+        for game in ("words", "mafia"):
+            queued = con.execute("SELECT COUNT(*) n FROM queues WHERE game=?", (game,)).fetchone()["n"]
+            active = con.execute("SELECT COUNT(*) n FROM matches WHERE game=? AND status='active'", (game,)).fetchone()["n"]
+            playing = con.execute("SELECT COUNT(*) n FROM match_players p JOIN matches m ON m.id=p.match_id WHERE m.game=? AND m.status='active'", (game,)).fetchone()["n"]
+            counts[game] = {"queued": queued, "matches": active, "playing": playing}
+        return counts
+
+
+@app.post("/api/queue/join")
+async def queue_join(payload: QueueRequest, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+    user = await current_user(x_telegram_init_data, x_demo_user)
+    game = payload.game
+    if game not in ("words", "mafia"):
+        raise HTTPException(400, "Неизвестная игра")
+    with closing(db()) as con:
+        existing = active_match_for(con, user["id"])
+        if existing:
+            return {"status": "matched", "match_id": existing["id"], "game": existing["game"]}
+        con.execute("DELETE FROM queues WHERE user_id=?", (user["id"],))
+        con.execute("INSERT INTO queues(game,user_id,joined_at) VALUES(?,?,?)", (game, user["id"], time.time()))
+        maybe_make_matches(con, game)
+        con.commit()
+        match = active_match_for(con, user["id"])
+        if match:
+            return {"status": "matched", "match_id": match["id"], "game": match["game"]}
+        n = con.execute("SELECT COUNT(*) n FROM queues WHERE game=?", (game,)).fetchone()["n"]
+        return {"status": "searching", "game": game, "queued": n}
+
+
+@app.post("/api/queue/random")
+async def queue_random(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+    user = await current_user(x_telegram_init_data, x_demo_user)
+    with closing(db()) as con:
+        existing = active_match_for(con, user["id"])
+        if existing:
+            return {"status": "matched", "match_id": existing["id"], "game": existing["game"]}
+        con.execute("DELETE FROM queues WHERE user_id=?", (user["id"],))
+        counts = {}
+        for game in ("words", "mafia"):
+            n = con.execute("SELECT COUNT(*) n FROM queues WHERE game=?", (game,)).fetchone()["n"]
+            counts[game] = n
+        # Prefer a queue close to starting; words needs one opponent, mafia needs four.
+        game = "words" if counts["words"] >= counts["mafia"] / 4 else "mafia"
+        con.execute("INSERT INTO queues(game,user_id,joined_at) VALUES(?,?,?)", (game, user["id"], time.time()))
+        maybe_make_matches(con, game)
+        con.commit()
+        match = active_match_for(con, user["id"])
+        if match:
+            return {"status": "matched", "match_id": match["id"], "game": match["game"]}
+        n = con.execute("SELECT COUNT(*) n FROM queues WHERE game=?", (game,)).fetchone()["n"]
+        return {"status": "searching", "game": game, "queued": n}
+
+
+@app.get("/api/queue/status")
+async def queue_status(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+    user = await current_user(x_telegram_init_data, x_demo_user)
+    with closing(db()) as con:
+        match = active_match_for(con, user["id"])
+        if match:
+            return {"status": "matched", "match_id": match["id"], "game": match["game"]}
+        queued = con.execute("SELECT game,joined_at FROM queues WHERE user_id=?", (user["id"],)).fetchone()
+        if not queued:
+            return {"status": "idle"}
+        maybe_make_matches(con, queued["game"])
+        con.commit()
+        match = active_match_for(con, user["id"])
+        if match:
+            return {"status": "matched", "match_id": match["id"], "game": match["game"]}
+        n = con.execute("SELECT COUNT(*) n FROM queues WHERE game=?", (queued["game"],)).fetchone()["n"]
+        return {"status": "searching", "game": queued["game"], "queued": n}
+
+
+@app.post("/api/queue/leave")
+async def queue_leave(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+    user = await current_user(x_telegram_init_data, x_demo_user)
+    with closing(db()) as con:
+        con.execute("DELETE FROM queues WHERE user_id=?", (user["id"],))
+        con.commit()
+    return {"status": "left"}
+
+
+@app.get("/api/match/{match_id}")
+async def api_match(match_id: str, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+    user = await current_user(x_telegram_init_data, x_demo_user)
+    with closing(db()) as con:
+        row = con.execute("SELECT m.* FROM matches m JOIN match_players p ON p.match_id=m.id WHERE m.id=? AND p.user_id=?",
+                          (match_id, user["id"])).fetchone()
+        if not row:
+            raise HTTPException(404, "Матч не найден")
+        state = json.loads(row["state"])
+        if row["status"] == "active" and state.get("deadline") and time.time() > state["deadline"]:
+            if row["game"] == "words":
+                other = next((x for x in state["players"] if x != user["id"]), None)
+                # Current turn player loses on timeout.
+                loser = state["players"][state["turn"]]
+                winner = next((x for x in state["players"] if x != loser), None)
+                finish_match(con, row, state, winner)
+            else:
+                resolve_mafia(con, row, state)
+                if not state.get("finished"):
+                    con.execute("UPDATE matches SET state=?,updated_at=? WHERE id=?", (json.dumps(state, ensure_ascii=False), time.time(), match_id))
+            con.commit()
+            row = con.execute("SELECT * FROM matches WHERE id=?", (match_id,)).fetchone()
+            state = json.loads(row["state"])
+        return {"id": match_id, "game": row["game"], "status": row["status"], "state": public_match_state(state, user["id"], row["game"])}
+
+
+@app.post("/api/match/{match_id}/action")
+async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+    user = await current_user(x_telegram_init_data, x_demo_user)
+    with closing(db()) as con:
+        row = con.execute("SELECT m.* FROM matches m JOIN match_players p ON p.match_id=m.id WHERE m.id=? AND p.user_id=?",
+                          (match_id, user["id"])).fetchone()
+        if not row:
+            raise HTTPException(404, "Матч не найден")
+        if row["status"] != "active":
+            raise HTTPException(400, "Матч уже завершён")
+        state = json.loads(row["state"])
+        if row["game"] == "words":
+            if payload.action != "word":
+                raise HTTPException(400, "Неизвестное действие")
+            if state["players"][state["turn"]] != user["id"]:
+                raise HTTPException(400, "Сейчас ход другого игрока")
+            word = normalize_word(str(payload.value or ""))
+            if not valid_word(word):
+                raise HTTPException(400, "Такое слово не найдено в словаре")
+            if word in state["used"]:
+                raise HTTPException(400, "Это слово уже использовали")
+            expected = next_letter(state["word"]).lower()
+            if not word.startswith(expected):
+                raise HTTPException(400, f"Нужно слово на букву {expected.upper()}")
+            state["word"] = word
+            state["used"].append(word)
+            state["scores"][str(user["id"])] += max(1, len(word))
+            state["history"].append({"user": user["id"], "name": user_name(user["id"]), "word": word})
+            state["round"] += 1
+            state["turn"] = (state["turn"] + 1) % len(state["players"])
+            state["deadline"] = time.time() + TURN_SECONDS
+            if state["round"] > 12:
+                winner = max(state["players"], key=lambda x: state["scores"][str(x)])
+                finish_match(con, row, state, winner)
+            else:
+                con.execute("UPDATE matches SET state=?,updated_at=? WHERE id=?", (json.dumps(state, ensure_ascii=False), time.time(), match_id))
+        else:
+            action = payload.action
+            target = int(payload.value or 0)
+            if target not in state["players"]:
+                raise HTTPException(400, "Неверная цель")
+            if user["id"] not in state["alive"]:
+                raise HTTPException(400, "Вы выбыли")
+            if target not in state["alive"]:
+                raise HTTPException(400, "Игрок уже выбыл")
+            role = state["roles"].get(str(user["id"]))
+            if state["phase"] == "night":
+                role_to_action = {"мафия": "kill", "доктор": "heal", "детектив": "investigate"}
+                expected_action = role_to_action.get(role)
+                if not expected_action or action != expected_action:
+                    raise HTTPException(400, "Сейчас вам нельзя выполнять это действие")
+                if target == user["id"] and action != "heal":
+                    raise HTTPException(400, "Нельзя выбрать себя")
+                state["night"][action] = target
+                needed = {"kill", "heal", "investigate"}
+                if needed.issubset(state["night"].keys()):
+                    resolve_mafia(con, row, state)
+            else:
+                if action != "vote":
+                    raise HTTPException(400, "Сейчас идёт дневное голосование")
+                state["votes"][str(user["id"])] = target
+                if len(state["votes"]) >= len(state["alive"]):
+                    resolve_mafia(con, row, state)
+            if state.get("finished"):
+                # finish_match already persisted final state
+                pass
+            else:
+                con.execute("UPDATE matches SET state=?,updated_at=? WHERE id=?", (json.dumps(state, ensure_ascii=False), time.time(), match_id))
+        con.commit()
+        updated = con.execute("SELECT * FROM matches WHERE id=?", (match_id,)).fetchone()
+        state = json.loads(updated["state"])
+        return {"ok": True, "status": updated["status"], "state": public_match_state(state, user["id"], updated["game"])}
+
+# -------------------------- Telegram bot -----------------------------------
+def webapp_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎮 Открыть GAMEHUB", web_app=WebAppInfo(url=PUBLIC_URL))]])
+
+
+@dp.message(CommandStart())
+async def start_cmd(message: Message):
+    if message.from_user:
+        ensure_user(message.from_user.id, message.from_user.full_name, message.from_user.username or "")
+    await message.answer(
+        "🎮 <b>GAMEHUB</b>\nИграй в слова, собирайся в Мафию и находи случайных соперников.\n\n"
+        "Открой приложение или запусти игру прямо в группе.",
+        reply_markup=webapp_keyboard(), parse_mode="HTML")
+
+
+@dp.message(Command("games"))
+async def games_cmd(message: Message):
+    await message.answer("🎮 <b>GAMEHUB</b>\n/words — локальная игра в слова\n/mafia — создать комнату Мафии\n/joinmafia — войти в комнату\n/players — список игроков и ID\n/startmafia — начать Мафию (от 5 игроков)\n/stopgame — остановить игру\n\nГлобальные игры — в Mini App.", parse_mode="HTML", reply_markup=webapp_keyboard())
+
+
+@dp.message(Command("words"))
+async def words_cmd(message: Message):
+    if not message.chat or message.chat.type == "private":
+        await message.answer("Локальная игра в слова запускается в групповом чате. Глобальная доступна в приложении.", reply_markup=webapp_keyboard())
+        return
+    with closing(db()) as con:
+        state = {"game": "words", "players": [], "word": random.choice(SEED_WORDS), "used": [], "scores": {}, "round": 1}
+        state["used"] = [normalize_word(state["word"])]
+        con.execute("INSERT INTO chat_games(chat_id,game,state,updated_at) VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET game=excluded.game,state=excluded.state,updated_at=excluded.updated_at",
+                    (message.chat.id, "words", json.dumps(state, ensure_ascii=False), time.time()))
+        con.commit()
+    await message.answer(f"🔤 <b>Игра в слова началась!</b>\nПервое слово: <b>{state['word']}</b>\nСледующее слово должно начинаться на <b>{next_letter(state['word'])}</b>.\n\nПишите слова прямо в чат. Повторяться нельзя. /stopgame — остановить.", parse_mode="HTML")
+
+
+@dp.message(Command("mafia"))
+async def mafia_cmd(message: Message):
+    if not message.chat or message.chat.type == "private":
+        await message.answer("Мафия запускается в группе. Глобальные комнаты доступны в Mini App.", reply_markup=webapp_keyboard())
+        return
+    with closing(db()) as con:
+        con.execute("DELETE FROM local_mafia_players WHERE chat_id=?", (message.chat.id,))
+        con.execute("INSERT INTO local_mafia_players(chat_id,user_id,name) VALUES(?,?,?)",
+                    (message.chat.id, message.from_user.id, message.from_user.full_name))
+        state = {"phase": "lobby", "owner": message.from_user.id, "players": [message.from_user.id]}
+        con.execute("INSERT INTO chat_games(chat_id,game,state,updated_at) VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET game=excluded.game,state=excluded.state,updated_at=excluded.updated_at",
+                    (message.chat.id, "mafia", json.dumps(state), time.time()))
+        con.commit()
+    await message.answer("🕵️ <b>Открыта комната Мафии!</b>\n/joinmafia — присоединиться\n/startmafia — начать (нужно минимум 5 игроков).\nКаждому игроку нужно сначала открыть бота в личке командой /start, чтобы получить роль.", parse_mode="HTML")
+
+
+@dp.message(Command("joinmafia"))
+async def join_mafia_cmd(message: Message):
+    if not message.chat or message.chat.type == "private":
+        return
+    with closing(db()) as con:
+        row = con.execute("SELECT state,game FROM chat_games WHERE chat_id=?", (message.chat.id,)).fetchone()
+        if not row or row["game"] != "mafia":
+            await message.answer("Сначала создай комнату командой /mafia.")
+            return
+        state = json.loads(row["state"])
+        if state.get("phase") != "lobby":
+            await message.answer("Игра уже началась.")
+            return
+        exists = con.execute("SELECT 1 FROM local_mafia_players WHERE chat_id=? AND user_id=?", (message.chat.id, message.from_user.id)).fetchone()
+        count = con.execute("SELECT COUNT(*) n FROM local_mafia_players WHERE chat_id=?", (message.chat.id,)).fetchone()["n"]
+        if exists:
+            await message.answer("Ты уже в комнате.")
+            return
+        if count >= MAX_MAFIA_PLAYERS:
+            await message.answer("Комната заполнена (максимум 8 игроков).")
+            return
+        con.execute("INSERT INTO local_mafia_players(chat_id,user_id,name) VALUES(?,?,?)", (message.chat.id, message.from_user.id, message.from_user.full_name))
+        state["players"].append(message.from_user.id)
+        con.execute("UPDATE chat_games SET state=?,updated_at=? WHERE chat_id=?", (json.dumps(state), time.time(), message.chat.id))
+        con.commit()
+        count += 1
+    await message.answer(f"➕ {html.escape(message.from_user.full_name)} присоединился. Игроков: {count}/{MAX_MAFIA_PLAYERS}")
+
+
+@dp.message(Command("players"))
+async def mafia_players_cmd(message: Message):
+    if not message.chat or message.chat.type == "private":
+        return
+    with closing(db()) as con:
+        rows = con.execute("SELECT user_id,name,alive FROM local_mafia_players WHERE chat_id=? ORDER BY rowid", (message.chat.id,)).fetchall()
+    if not rows:
+        await message.answer("Сейчас нет комнаты Мафии. Создай её командой /mafia.")
+        return
+    lines = [f"{html.escape(r['name'])} — <code>{r['user_id']}</code> {'(выбыл)' if not r['alive'] else ''}" for r in rows]
+    await message.answer("👥 <b>Игроки и их ID</b>\n" + "\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("startmafia"))
+async def start_mafia_cmd(message: Message):
+    if not message.chat or message.chat.type == "private":
+        return
+    with closing(db()) as con:
+        row = con.execute("SELECT state FROM chat_games WHERE chat_id=? AND game='mafia'", (message.chat.id,)).fetchone()
+        if not row:
+            await message.answer("Сначала создай комнату /mafia.")
+            return
+        state = json.loads(row["state"])
+        if state.get("owner") != message.from_user.id:
+            await message.answer("Начать игру может создатель комнаты.")
+            return
+        players = con.execute("SELECT user_id,name FROM local_mafia_players WHERE chat_id=?", (message.chat.id,)).fetchall()
+        if len(players) < MIN_MAFIA_PLAYERS:
+            await message.answer(f"Нужно минимум {MIN_MAFIA_PLAYERS} игроков. Сейчас: {len(players)}.")
+            return
+        ids = [int(p["user_id"]) for p in players]
+        random.shuffle(ids)
+        roles = {str(uid): "мирный" for uid in ids}
+        roles[str(ids[0])] = "мафия"; roles[str(ids[1])] = "доктор"; roles[str(ids[2])] = "детектив"
+        for uid in ids:
+            con.execute("UPDATE local_mafia_players SET role=?,alive=1 WHERE chat_id=? AND user_id=?", (roles[str(uid)], message.chat.id, uid))
+        state = {"phase": "night", "owner": message.from_user.id, "players": ids, "alive": ids[:], "round": 1, "votes": {}, "night": {}, "roles": roles}
+        con.execute("UPDATE chat_games SET state=?,updated_at=? WHERE chat_id=?", (json.dumps(state), time.time(), message.chat.id))
+        con.commit()
+    for uid in ids:
+        try:
+            await bot.send_message(uid, f"Твоя роль в Мафии: <b>{roles[str(uid)].upper()}</b>.\n" + ("Ночью используй /kill ID, /heal ID или /check ID в личке бота." if roles[str(uid)] in ("мафия", "доктор", "детектив") else "Жди наступления дня."), parse_mode="HTML")
+        except Exception:
+            pass
+    await message.answer("🌙 <b>Игра началась!</b> Роли отправлены в личные сообщения.\nНочью специальные роли выполняют действия в личке бота. Днём голосуйте командой /vote ID в группе.", parse_mode="HTML")
+
+
+@dp.message(Command("stopgame"))
+async def stop_game_cmd(message: Message):
+    if not message.chat or message.chat.type == "private":
+        return
+    with closing(db()) as con:
+        con.execute("DELETE FROM chat_games WHERE chat_id=?", (message.chat.id,))
+        con.execute("DELETE FROM local_mafia_players WHERE chat_id=?", (message.chat.id,))
+        con.commit()
+    await message.answer("Игра остановлена.")
+
+
+@dp.message(Command("kill"))
+@dp.message(Command("heal"))
+@dp.message(Command("check"))
+async def local_mafia_night_action(message: Message):
+    if not message.chat or message.chat.type != "private":
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer("Укажи ID цели, например /kill 123456789")
+        return
+    target = int(parts[1]); action = parts[0].split("@")[0].lstrip("/")
+    with closing(db()) as con:
+        rows = con.execute("SELECT g.chat_id,g.state,p.role,p.alive FROM chat_games g JOIN local_mafia_players p ON p.chat_id=g.chat_id WHERE g.game='mafia' AND p.user_id=?", (message.from_user.id,)).fetchall()
+        if not rows:
+            await message.answer("Активная локальная игра не найдена.")
+            return
+        row = rows[0]; state = json.loads(row["state"])
+        if state.get("phase") != "night":
+            await message.answer("Сейчас не ночь.")
+            return
+        role = row["role"]
+        if not row["alive"]:
+            await message.answer("Вы выбыли и не можете действовать.")
+            return
+        expected = {"kill": "мафия", "heal": "доктор", "check": "детектив"}.get(action)
+        if role != expected:
+            await message.answer("Твоя роль не может выполнить это действие.")
+            return
+        if target not in state["players"] or target == message.from_user.id:
+            await message.answer("Неверная цель.")
+            return
+        state.setdefault("night", {})[action] = target
+        announcement = None
+        required = []
+        for special_role, special_action in (("мафия", "kill"), ("доктор", "heal"), ("детектив", "check")):
+            if any(state["roles"].get(str(uid)) == special_role for uid in state["alive"]):
+                required.append(special_action)
+        if all(k in state["night"] for k in required):
+            victim = state["night"].get("kill")
+            if victim != state["night"].get("heal") and victim in state["alive"]:
+                state["alive"].remove(victim)
+                con.execute("UPDATE local_mafia_players SET alive=0 WHERE chat_id=? AND user_id=?", (row["chat_id"], victim))
+                announcement = f"🌅 Утром обнаружено, что игрок {victim} выбыл. Начинается обсуждение и голосование: /vote ID."
+            else:
+                announcement = "🌅 Все пережили ночь. Начинается обсуждение и голосование: /vote ID."
+            state["phase"] = "day"
+            state["votes"] = {}
+            state["night"] = {}
+            mafia_alive = sum(1 for x in state["alive"] if state["roles"].get(str(x)) == "мафия")
+            town_alive = len(state["alive"]) - mafia_alive
+            if mafia_alive == 0 or mafia_alive >= town_alive:
+                state["phase"] = "finished"
+                announcement += "\n🏁 Победили " + ("мирные жители!" if mafia_alive == 0 else "мафия!")
+        con.execute("UPDATE chat_games SET state=?,updated_at=? WHERE chat_id=?", (json.dumps(state), time.time(), row["chat_id"]))
+        con.commit()
+    await message.answer("Действие принято.")
+    if announcement and bot:
+        await bot.send_message(row["chat_id"], announcement)
+
+
+@dp.message(Command("vote"))
+async def local_mafia_vote(message: Message):
+    if not message.chat or message.chat.type == "private":
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer("Используй /vote ID игрока")
+        return
+    target = int(parts[1])
+    with closing(db()) as con:
+        row = con.execute("SELECT state FROM chat_games WHERE chat_id=? AND game='mafia'", (message.chat.id,)).fetchone()
+        if not row:
+            await message.answer("Активная Мафия не найдена.")
+            return
+        state = json.loads(row["state"])
+        if state.get("phase") != "day":
+            await message.answer("Сейчас не день голосования.")
+            return
+        if target not in state["players"]:
+            await message.answer("Нет такого игрока в комнате.")
+            return
+        if message.from_user.id not in state.get("alive", state["players"]):
+            await message.answer("Вы выбыли и не можете голосовать.")
+            return
+        if target not in state.get("alive", state["players"]):
+            await message.answer("Этот игрок уже выбыл.")
+            return
+        state.setdefault("votes", {})[str(message.from_user.id)] = target
+        announcement = None
+        alive = state.get("alive", state["players"])
+        if len(state["votes"]) >= len(alive):
+            tally = {}
+            for v in state["votes"].values(): tally[str(v)] = tally.get(str(v), 0) + 1
+            if tally:
+                high = max(tally.values()); leaders = [int(k) for k,v in tally.items() if v == high]
+                if len(leaders) == 1 and leaders[0] in alive:
+                    eliminated = leaders[0]; alive.remove(eliminated)
+                    con.execute("UPDATE local_mafia_players SET alive=0 WHERE chat_id=? AND user_id=?", (message.chat.id, eliminated))
+                    announcement = f"🗳️ Игрок {eliminated} исключён голосованием."
+                else: announcement = "🗳️ Ничья голосов. Никто не исключён."
+            mafia_alive = sum(1 for x in alive if state["roles"].get(str(x)) == "мафия")
+            town_alive = len(alive) - mafia_alive
+            if mafia_alive == 0 or mafia_alive >= town_alive:
+                state["phase"] = "finished"
+                announcement = (announcement or "") + "\n🏁 Победили " + ("мирные жители!" if mafia_alive == 0 else "мафия!")
+            else:
+                state["phase"] = "night"; state["round"] += 1; state["votes"] = {}
+                announcement = (announcement or "") + "\n🌙 Наступила ночь. Спецроли, используйте /kill ID, /heal ID или /check ID в личке."
+        con.execute("UPDATE chat_games SET state=?,updated_at=? WHERE chat_id=?", (json.dumps(state), time.time(), message.chat.id))
+        con.commit()
+    await message.answer("Голос принят.")
+    if announcement and bot:
+        await bot.send_message(message.chat.id, announcement)
+
+
+@dp.message(F.chat.type.in_({"group", "supergroup"}), ~F.text.startswith("/"))
+async def local_words_messages(message: Message):
+    if not message.text or not message.from_user:
+        return
+    with closing(db()) as con:
+        row = con.execute("SELECT state FROM chat_games WHERE chat_id=? AND game='words'", (message.chat.id,)).fetchone()
+        if not row:
+            return
+        state = json.loads(row["state"])
+        word = normalize_word(message.text.strip())
+        if not word:
+            return
+        expected = next_letter(state["word"]).lower()
+        if not valid_word(word) or word in state["used"] or not word.startswith(expected):
+            return
+        state["word"] = word
+        state["used"].append(word)
+        state["scores"][str(message.from_user.id)] = state["scores"].get(str(message.from_user.id), 0) + len(word)
+        state["round"] += 1
+        con.execute("UPDATE chat_games SET state=?,updated_at=? WHERE chat_id=?", (json.dumps(state, ensure_ascii=False), time.time(), message.chat.id))
+        con.commit()
+    await message.reply(f"✅ {html.escape(message.from_user.first_name)}: <b>{html.escape(word.upper())}</b>\nСледующая буква: <b>{next_letter(word)}</b> · Ходов: {state['round']-1}", parse_mode="HTML")
+
+# ----------------------------- Mini App UI ---------------------------------
+HTML = r'''<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>GAMEHUB</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{color-scheme:dark;--bg:#0d1018;--panel:#171d2a;--panel2:#20293a;--text:#f3f5fb;--muted:#9aa6bb;--accent:#8b7cff;--green:#55d6a0;--line:#2a3447}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px system-ui,-apple-system,Segoe UI,sans-serif}button,input{font:inherit}button{border:0;border-radius:14px;padding:14px 16px;background:var(--accent);color:white;font-weight:700;cursor:pointer}button.secondary{background:var(--panel2)}button:disabled{opacity:.45}.wrap{max-width:620px;margin:auto;padding:18px 16px 96px}.top{display:flex;align-items:center;justify-content:space-between;margin:8px 0 22px}.brand{font-size:25px;font-weight:900;letter-spacing:1px}.muted{color:var(--muted)}.card{background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:17px;margin:12px 0}.hero{background:linear-gradient(135deg,#5146a8,#263a70);border:0}.hero h2{font-size:23px;margin:0 0 6px}.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.game{min-height:120px;text-align:left;background:var(--panel);border:1px solid var(--line);padding:16px}.game .emoji{font-size:28px;display:block;margin-bottom:10px}.game small{display:block;color:var(--muted);font-weight:400;margin-top:5px}.big{font-size:30px;font-weight:900}.hidden{display:none!important}.tabs{position:fixed;bottom:0;left:0;right:0;background:#111722ee;backdrop-filter:blur(14px);border-top:1px solid var(--line);display:flex;justify-content:space-around;padding:10px 4px max(10px,env(safe-area-inset-bottom));z-index:5}.tabs button{background:transparent;color:var(--muted);padding:7px 12px;font-size:12px}.tabs button.active{color:white}.tabs span{display:block;font-size:20px;margin-bottom:3px}.title{font-size:22px;font-weight:850;margin:18px 0 8px}.stat{font-size:22px;font-weight:800}.inputrow{display:flex;gap:8px}.inputrow input{min-width:0;flex:1;background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:13px;color:white}.player{padding:12px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between}.pill{background:var(--panel2);border-radius:99px;padding:5px 10px;font-size:12px;color:var(--muted)}.notice{color:var(--green);min-height:22px;margin:8px 0}.word{font-size:32px;letter-spacing:2px;font-weight:900;margin:16px 0}.log{font-size:14px;line-height:1.6;color:var(--muted)}.small{font-size:12px}.center{text-align:center}.spacer{height:8px}
+</style></head><body><div class="wrap"><header class="top"><div><div class="brand">GAMEHUB</div><div class="muted small">Играй вместе</div></div><div class="pill" id="online">Загрузка…</div></header>
+<section id="home"><div class="card hero"><div class="muted small">ТВОЯ ИГРОВАЯ ЭКОСИСТЕМА</div><h2>Во что сыграем?</h2><div class="muted">Случайная игра или конкретный режим — выбирай сам.</div><div class="spacer"></div><button style="width:100%" onclick="randomGame()">🎲 Найти случайную игру</button></div><div class="title">Выбрать игру</div><div class="grid"><button class="game" onclick="join('words')"><span class="emoji">🔤</span><b>Слова</b><small>Дуэли и словесные баталии</small></button><button class="game" onclick="join('mafia')"><span class="emoji">🕵️</span><b>Мафия</b><small>Роли, ночь и голосование</small></button></div><div class="card"><div class="row"><b>Активность платформы</b><span class="pill">сейчас</span></div><div class="row" style="margin-top:12px"><span class="muted">Слова · в очереди</span><b id="wq">—</b></div><div class="row" style="margin-top:8px"><span class="muted">Мафия · в очереди</span><b id="mq">—</b></div></div></section>
+<section id="queue" class="hidden"><div class="card center"><div class="big" id="queueEmoji">🔎</div><h2 id="queueTitle">Ищем игроков</h2><p class="muted" id="queueText">Подбираем соперников…</p><div class="notice" id="queueNotice"></div><button class="secondary" onclick="leaveQueue()">Отменить поиск</button></div></section>
+<section id="match" class="hidden"><div class="row"><button class="secondary" onclick="goHome()">← В лобби</button><span class="pill" id="matchType">Матч</span></div><div id="matchContent"></div></section>
+<section id="profile" class="hidden"><div class="title">Профиль</div><div class="card"><div class="big" id="profileName">Игрок</div><div class="muted" id="profileId"></div><div class="grid" style="margin-top:15px"><div><div class="muted small">Уровень</div><div class="stat" id="level">1</div></div><div><div class="muted small">Опыт</div><div class="stat" id="xp">0</div></div><div><div class="muted small">Победы</div><div class="stat" id="wins">0</div></div><div><div class="muted small">Поражения</div><div class="stat" id="losses">0</div></div></div></div><div class="card"><b>Рейтинги</b><div class="row" style="margin-top:12px"><span>🔤 Слова</span><b id="wrating">1000</b></div><div class="row" style="margin-top:8px"><span>🕵️ Мафия</span><b id="mrating">1000</b></div></div></section>
+<section id="friends" class="hidden"><div class="title">Друзья</div><div class="card"><p class="muted">Приглашай друзей в GAMEHUB через ссылку своего бота. Система вызовов появится в следующем обновлении.</p><button onclick="shareApp()">Пригласить друга</button></div></section>
+</div><nav class="tabs"><button class="active" data-tab="home" onclick="tab('home',this)"><span>🎮</span>Играть</button><button data-tab="friends" onclick="tab('friends',this)"><span>👥</span>Друзья</button><button data-tab="profile" onclick="tab('profile',this)"><span>👤</span>Профиль</button></nav>
+<script>
+const tg=window.Telegram?.WebApp;tg?.ready();tg?.expand();
+let initData=tg?.initData||'',demoId=localStorage.getItem('gh_demo')||'900000001',me=null,matchId=null,poll=null,gameNow=null;
+const headers=()=>({'Content-Type':'application/json','X-Telegram-Init-Data':initData,'X-Demo-User':(!initData?'900000001':'')});
+async function api(path,method='GET',body=null){let r=await fetch(path,{method,headers:headers(),body:body?JSON.stringify(body):null});let d=await r.json();if(!r.ok)throw Error(d.detail||'Ошибка');return d}
+function show(id){['home','queue','match','profile','friends'].forEach(x=>document.getElementById(x).classList.toggle('hidden',x!==id));}
+function tab(id,el){if(poll){clearInterval(poll);poll=null}show(id);document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));el?.classList.add('active');if(id==='profile')loadMe()}
+async function loadMe(){try{let d=await api('/api/me');me=d.user;let p=d.profile;document.getElementById('profileName').textContent=me.name;document.getElementById('profileId').textContent='ID '+me.id;document.getElementById('level').textContent=Math.floor(p.xp/100)+1;document.getElementById('xp').textContent=p.xp;document.getElementById('wins').textContent=p.wins;document.getElementById('losses').textContent=p.losses;document.getElementById('wrating').textContent=p.words_rating;document.getElementById('mrating').textContent=p.mafia_rating}catch(e){console.warn(e)}}
+async function loadLobby(){try{let d=await api('/api/lobby');document.getElementById('wq').textContent=d.words.queued;document.getElementById('mq').textContent=d.mafia.queued;document.getElementById('online').textContent=(d.words.playing+d.mafia.playing)+' в игре'}catch(e){document.getElementById('online').textContent='GAMEHUB'}}
+async function join(game){gameNow=game;show('queue');document.getElementById('queueTitle').textContent=game==='words'?'Ищем соперника':'Собираем комнату Мафии';document.getElementById('queueText').textContent=game==='words'?'Нужен ещё один игрок.':'Нужно от 5 до 8 игроков.';document.getElementById('queueEmoji').textContent=game==='words'?'🔤':'🕵️';try{let d=await api('/api/queue/join','POST',{game});if(d.status==='matched'){matchId=d.match_id;openMatch()}else{document.getElementById('queueNotice').textContent='В очереди: '+d.queued;poll=setInterval(checkQueue,1800)}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
+async function randomGame(){show('queue');document.getElementById('queueTitle').textContent='Подбираем игру';document.getElementById('queueText').textContent='Ищем наиболее подходящую активную очередь…';try{let d=await api('/api/queue/random','POST');gameNow=d.game;if(d.status==='matched'){matchId=d.match_id;openMatch()}else{document.getElementById('queueNotice').textContent='Подбираем: '+(d.game==='words'?'Слова':'Мафия');poll=setInterval(checkQueue,1800)}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
+async function checkQueue(){try{await loadLobby();let d=await api('/api/queue/status');if(d.status==='matched'){clearInterval(poll);poll=null;matchId=d.match_id;openMatch()}else if(d.status==='searching'){document.getElementById('queueNotice').textContent='В очереди: '+d.queued}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
+async function leaveQueue(){if(poll)clearInterval(poll);poll=null;try{await api('/api/queue/leave','POST')}catch(e){}goHome()}
+function goHome(){if(poll)clearInterval(poll);poll=null;show('home');document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));document.querySelector('[data-tab="home"]').classList.add('active');loadLobby()}
+async function openMatch(){show('match');document.getElementById('matchContent').innerHTML='<div class="card center">Загружаем матч…</div>';await refreshMatch();if(poll)clearInterval(poll);poll=setInterval(refreshMatch,1400)}
+async function refreshMatch(){try{let d=await api('/api/match/'+matchId);renderMatch(d);if(d.status==='finished'&&poll){clearInterval(poll);poll=null}}catch(e){document.getElementById('matchContent').innerHTML='<div class="card">'+esc(e.message)+'</div>'}}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function renderMatch(d){gameNow=d.game;document.getElementById('matchType').textContent=d.game==='words'?'🔤 Слова':'🕵️ Мафия';let s=d.state,el=document.getElementById('matchContent');if(d.game==='words'){let turn=s.players[s.turn],mine=turn===s.me;el.innerHTML=`<div class="card"><div class="muted small">РАУНД ${s.round} / 12</div><div class="word">${esc(s.word.toUpperCase())}</div><div class="muted">Следующая буква: <b>${esc(nextLetterJS(s.word))}</b></div><div class="notice">${mine?'Ваш ход!':'Ходит '+esc(s.player_names[String(turn)]||'соперник')}</div>${mine&&!s.finished?`<div class="inputrow"><input id="wordInput" placeholder="Введите слово" maxlength="30"><button onclick="sendWord()">Ответить</button></div>`:''}</div><div class="card"><b>История</b><div class="log">${(s.history||[]).slice(-8).map(x=>esc(x.name)+': <b>'+esc(x.word.toUpperCase())+'</b>').join('<br>')||'Пока нет ходов'}</div></div><div class="card"><b>Счёт</b>${s.players.map(id=>`<div class="player"><span>${esc(s.player_names[String(id)]||id)} ${id===s.me?'(вы)':''}</span><b>${s.scores[String(id)]||0}</b></div>`).join('')}</div>${s.finished?`<div class="card center"><h2>${s.winner===s.me?'🏆 Вы победили!':'Матч завершён'}</h2><button onclick="goHome()">В лобби</button></div>`:''}`}
+else{let players=s.players_view||[],myAlive=players.find(x=>x.id===s.me)?.alive,role=s.my_role;let action='';if(!s.finished&&myAlive){if(s.phase==='day'){action=`<div class="title">Дневное голосование</div><div class="grid">${players.filter(x=>x.alive&&x.id!==s.me).map(x=>`<button class="secondary" onclick="mafiaAction('vote',${x.id})">Голос: ${esc(x.name)}</button>`).join('')}</div>`}else if(role==='мафия'||role==='доктор'||role==='детектив'){let a=role==='мафия'?'kill':role==='доктор'?'heal':'investigate';action=`<div class="title">Ночное действие: ${esc(role)}</div><div class="grid">${players.filter(x=>x.alive&&(x.id!==s.me||role==='доктор')).map(x=>`<button class="secondary" onclick="mafiaAction('${a}',${x.id})">${role==='мафия'?'Устранить':role==='доктор'?'Защитить':'Проверить'}: ${esc(x.name)}</button>`).join('')}</div>`}}el.innerHTML=`<div class="card"><div class="muted small">ДЕНЬ ${s.round}</div><div class="word">${s.finished?'Игра окончена':s.phase==='night'?'🌙 Ночь':'☀️ День'}</div><div>Ваша роль: <b>${esc(role||'—')}</b></div><div class="notice">${myAlive?'Вы в игре':'Вы выбыли'}</div>${s.private_result?`<div class="card">🔎 ${esc(s.private_result)}</div>`:''}${action}</div><div class="card"><b>Игроки</b>${players.map(p=>`<div class="player"><span>${esc(p.name)} ${p.id===s.me?'(вы)':''}</span><span class="pill">${p.alive?'В игре':(p.role||'Выбыл')}</span></div>`).join('')}</div><div class="card"><b>События</b><div class="log">${(s.log||[]).slice(-10).map(esc).join('<br>')}</div></div>${s.finished?`<div class="card center"><h2>${s.winner===s.me?'🏆 Победа!':'Матч завершён'}</h2><button onclick="goHome()">В лобби</button></div>`:''}`}}
+function nextLetterJS(w){let a=String(w).toUpperCase().replace(/[^А-ЯЁ]/g,'').replace(/Ё/g,'Е');for(let i=a.length-1;i>=0;i--)if(!'ЬЪЫ'.includes(a[i]))return a[i];return 'А'}
+async function sendWord(){let v=document.getElementById('wordInput')?.value.trim();if(!v)return;try{await api('/api/match/'+matchId+'/action','POST',{action:'word',value:v});await refreshMatch()}catch(e){alert(e.message)}}
+async function mafiaAction(action,target){try{await api('/api/match/'+matchId+'/action','POST',{action,value:target});await refreshMatch()}catch(e){alert(e.message)}}
+function shareApp(){if(tg?.openTelegramLink&&location.href)tg.openTelegramLink('https://t.me/share/url?url='+encodeURIComponent(location.href)+'&text='+encodeURIComponent('Пойдём играть в GAMEHUB!'));else alert('Открой приложение через Telegram, чтобы пригласить друга.')}
+loadMe();loadLobby();setInterval(loadLobby,8000);
+</script></body></html>'''
+
+# ----------------------------- Entrypoint ----------------------------------
+async def run_all():
+    global bot
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN в переменных окружения")
+    init_db()
+    bot = Bot(BOT_TOKEN)
+    config = uvicorn.Config(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")), log_level="info", proxy_headers=True)
+    server = uvicorn.Server(config)
+    await asyncio.gather(server.serve(), dp.start_polling(bot))
+
+
+if __name__ == "__main__":
+    init_db()
+    if not BOT_TOKEN:
+        print("Укажите BOT_TOKEN в переменных окружения. Для локальной проверки интерфейса: DEV_MODE=true uvicorn main:app --port 8000")
+        if DEV_MODE:
+            uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+        else:
+            raise SystemExit(1)
+    else:
+        asyncio.run(run_all())
