@@ -784,7 +784,12 @@ async def words_cmd(message: Message):
         await message.answer("Локальная игра в слова запускается в групповом чате. Глобальная доступна в приложении.", reply_markup=webapp_keyboard())
         return
     with closing(db()) as con:
-        state = {"game": "words", "players": [], "word": random.choice(SEED_WORDS), "used": [], "scores": {}, "round": 1, "last_user": None}
+        existing = con.execute("SELECT game,state FROM chat_games WHERE chat_id=?", (message.chat.id,)).fetchone()
+        if existing:
+            old_state = json.loads(existing["state"])
+            await message.answer("В этом чате уже идёт игра. Остановить или заменить её может только создатель: /stopgame.")
+            return
+        state = {"game": "words", "owner": message.from_user.id, "created_at": time.time(), "players": [], "word": random.choice(SEED_WORDS), "used": [], "scores": {}, "round": 1, "last_user": None}
         state["used"] = [normalize_word(state["word"])]
         con.execute("INSERT INTO chat_games(chat_id,game,state,updated_at) VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET game=excluded.game,state=excluded.state,updated_at=excluded.updated_at",
                     (message.chat.id, "words", json.dumps(state, ensure_ascii=False), time.time()))
@@ -798,8 +803,13 @@ async def capitals_cmd(message: Message):
         await message.answer("Игра в столицы запускается в групповом чате.")
         return
     country = random.choice(list(CAPITALS))
-    state = {"country": country, "used": [country], "scores": {}, "round": 1, "last_user": None}
+    state = {"country": country, "used": [country], "scores": {}, "round": 1, "last_user": None,
+             "owner": message.from_user.id, "created_at": time.time()}
     with closing(db()) as con:
+        existing = con.execute("SELECT game,state FROM chat_games WHERE chat_id=?", (message.chat.id,)).fetchone()
+        if existing:
+            await message.answer("В этом чате уже идёт игра. Остановить или заменить её может только создатель: /stopgame.")
+            return
         con.execute("INSERT INTO chat_games(chat_id,game,state,updated_at) VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET game=excluded.game,state=excluded.state,updated_at=excluded.updated_at",
                     (message.chat.id, "capitals", json.dumps(state, ensure_ascii=False), time.time()))
         con.commit()
@@ -812,6 +822,10 @@ async def mafia_cmd(message: Message):
         await message.answer("Мафия запускается в группе. Глобальные комнаты доступны в Mini App.", reply_markup=webapp_keyboard())
         return
     with closing(db()) as con:
+        existing = con.execute("SELECT game FROM chat_games WHERE chat_id=?", (message.chat.id,)).fetchone()
+        if existing:
+            await message.answer("В этом чате уже идёт игра. Сначала её должен завершить создатель: /stopgame.")
+            return
         con.execute("DELETE FROM local_mafia_players WHERE chat_id=?", (message.chat.id,))
         con.execute("INSERT INTO local_mafia_players(chat_id,user_id,name) VALUES(?,?,?)",
                     (message.chat.id, message.from_user.id, message.from_user.full_name))
@@ -904,10 +918,23 @@ async def stop_game_cmd(message: Message):
         return
     with closing(db()) as con:
         row = con.execute("SELECT game,state FROM chat_games WHERE chat_id=?", (message.chat.id,)).fetchone()
-        if row and row["game"] == "mafia":
-            state = json.loads(row["state"])
-            if state.get("owner") != message.from_user.id:
-                await message.answer("Остановить Мафию может только создатель комнаты.")
+        if not row:
+            await message.answer("В этом чате сейчас нет активной игры.")
+            return
+        state = json.loads(row["state"])
+        owner = state.get("owner")
+        if owner is not None and owner != message.from_user.id:
+            await message.answer("Остановить игру может только её создатель.")
+            return
+        if owner is None:
+            # Older games without an owner can only be stopped by a chat administrator.
+            try:
+                member = await bot.get_chat_member(message.chat.id, message.from_user.id)
+                if member.status not in ("creator", "administrator"):
+                    await message.answer("У этой старой игры нет сохранённого владельца. Остановить её может только администратор чата.")
+                    return
+            except Exception:
+                await message.answer("Не удалось проверить права. Остановить эту старую игру может администратор чата.")
                 return
         con.execute("DELETE FROM chat_games WHERE chat_id=?", (message.chat.id,))
         con.execute("DELETE FROM local_mafia_players WHERE chat_id=?", (message.chat.id,))
