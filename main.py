@@ -1411,6 +1411,29 @@ async def local_words_messages(message: Message):
     ensure_user(message.from_user.id, message.from_user.full_name, message.from_user.username or "")
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")
+        local = con.execute("SELECT state FROM chat_games WHERE chat_id=? AND game='capitals'", (message.chat.id,)).fetchone()
+        if local:
+            state = json.loads(local["state"])
+            answer = normalize_capital(message.text.strip())
+            accepted = [normalize_capital(x) for x in CAPITALS.get(state["country"], [])]
+            if answer not in accepted:
+                con.rollback()
+                return
+            country = state["country"]
+            state["scores"][str(message.from_user.id)] = state["scores"].get(str(message.from_user.id), 0) + 1
+            state["used"].append(country)
+            remaining = [c for c in CAPITALS if c not in state["used"]]
+            state["round"] += 1
+            if remaining:
+                state["country"] = random.choice(remaining)
+                reply = f"🌍 Верно, {html.escape(message.from_user.first_name)}! <b>{html.escape(country)}</b> — {html.escape(message.text.strip())}.\\nСледующая страна: <b>{html.escape(state['country'])}</b>."
+            else:
+                reply = "🏁 Все страны пройдены! Игра окончена."
+                con.execute("DELETE FROM chat_games WHERE chat_id=?", (message.chat.id,))
+            con.execute("UPDATE chat_games SET state=?,updated_at=? WHERE chat_id=?", (json.dumps(state, ensure_ascii=False), time.time(), message.chat.id))
+            con.commit()
+            await message.reply(reply, parse_mode="HTML")
+            return
         row = con.execute("SELECT m.id,m.state FROM global_games g JOIN matches m ON m.id=g.match_id WHERE g.game='words' AND m.status='active'").fetchone()
         if row:
             mid = row["id"]
