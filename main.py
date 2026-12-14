@@ -49,7 +49,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8000").strip().rstrip("/")
 if PUBLIC_URL and not PUBLIC_URL.startswith(("http://", "https://")):
     PUBLIC_URL = "https://" + PUBLIC_URL
-BOT_USERNAME = os.getenv("TELEGRAM_BOT_USERNAME", "")
+BOT_USERNAME = os.getenv("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
 DATABASE_PATH = os.getenv("DATABASE_PATH", "gamehub.sqlite3")
 DEV_MODE = os.getenv("DEV_MODE", "false").lower() == "true"
 MIN_MAFIA_PLAYERS = 5
@@ -1637,7 +1637,15 @@ async def run_all():
     # Verify the configured token once and log the public bot identity. This makes
     # a wrong Bothost BOT_TOKEN visible immediately without ever logging the token.
     bot_identity = await bot.get_me()
-    log.info("Telegram bot token verified: @%s (id=%s)", bot_identity.username or "unknown", bot_identity.id)
+    actual_username = (bot_identity.username or "").strip().lstrip("@")
+    log.info("Telegram bot token verified: @%s (id=%s)", actual_username or "unknown", bot_identity.id)
+    if BOT_USERNAME and actual_username and BOT_USERNAME.casefold() != actual_username.casefold():
+        raise RuntimeError(
+            f"TELEGRAM_BOT_USERNAME указывает @{BOT_USERNAME}, "
+            f"но BOT_TOKEN принадлежит @{actual_username}"
+        )
+    if not PUBLIC_URL.startswith("https://") and not PUBLIC_URL.startswith(("http://localhost", "http://127.0.0.1")):
+        raise RuntimeError("PUBLIC_URL должен быть публичным HTTPS-адресом Telegram Mini App")
     config = uvicorn.Config(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")), log_level="info", proxy_headers=True)
     server = uvicorn.Server(config)
     await asyncio.gather(server.serve(), dp.start_polling(bot))
