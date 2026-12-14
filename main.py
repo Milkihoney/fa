@@ -1068,7 +1068,7 @@ async def words_cmd(message: Message):
         con.execute("INSERT INTO chat_games(chat_id,game,state,updated_at) VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET game=excluded.game,state=excluded.state,updated_at=excluded.updated_at",
                     (message.chat.id, "words", json.dumps(state, ensure_ascii=False), time.time()))
         con.commit()
-    await message.answer(f"🔤 <b>Игра в слова началась!</b>\nПервое слово: <b>{state['word']}</b>\nСледующее слово должно начинаться на <b>{next_letter(state['word'])}</b>.\n\nПишите слова прямо в чат. Повторяться нельзя. /stopgame — остановить.", parse_mode="HTML")
+    await message.answer(f"🔤 <b>Игра в слова началась!</b>\nПервое слово: <b>{state['word']}</b>\nСледующее слово должно начинаться на <b>{next_letter(state['word'])}</b>.\n\nПишите слова прямо в чат. Можно играть одному, повторять слова и использовать глаголы. /stopgame — остановить.", parse_mode="HTML")
 
 
 @dp.message(Command("capitals"))
@@ -1355,15 +1355,10 @@ async def local_words_messages(message: Message):
             if not valid_word(word):
                 await message.reply("Такого слова не нашёл. Подходят существительные, глаголы и другие формы.")
                 return
-            if word in state["used"]:
-                await message.reply("Это слово уже было. Повторы запрещены.")
-                return
             if not word.startswith(expected):
                 await message.reply(f"Нужно слово на букву {expected.upper()}.")
                 return
-            if state.get("last_user") == message.from_user.id:
-                await message.reply("Дайте следующему игроку сделать ход 🙂")
-                return
+            # Solo play is allowed: the same participant may make consecutive moves.
             state["last_user"] = message.from_user.id
             state["word"] = word
             state["used"].append(word)
@@ -1438,7 +1433,7 @@ async function solo(game){show('queue');document.getElementById('queueTitle').te
 async function randomGame(){show('queue');document.getElementById('queueTitle').textContent='Подбираем игру';document.getElementById('queueText').textContent='Ищем наиболее подходящую активную очередь…';try{let d=await api('/api/queue/random','POST');gameNow=d.game;if(d.status==='matched'){matchId=d.match_id;openMatch()}else{document.getElementById('queueNotice').textContent='Подбираем: '+(d.game==='words'?'Слова':d.game==='capitals'?'Столицы':'Мафия');poll=setInterval(checkQueue,1800)}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
 async function checkQueue(){try{await loadLobby();let d=await api('/api/queue/status');if(d.status==='matched'){clearInterval(poll);poll=null;matchId=d.match_id;openMatch()}else if(d.status==='searching'){document.getElementById('queueNotice').textContent='В очереди: '+d.queued}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
 async function leaveQueue(){if(poll)clearInterval(poll);poll=null;try{await api('/api/queue/leave','POST')}catch(e){}goHome()}
-function goHome(){if(poll)clearInterval(poll);poll=null;stopRoomPoll();closeMatchSocket();matchId=null;show('home');document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));document.querySelector('[data-tab="home"]').classList.add('active');loadLobby()}
+function goHome(){if(poll)clearInterval(poll);poll=null;closeMatchSocket();matchId=null;show('home');document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));document.querySelector('[data-tab="home"]').classList.add('active');loadLobby()}
 let matchSocket=null,lastMatchUpdate=0,reconnectTimer=null,socketPingTimer=null;
 function closeMatchSocket(){if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}if(socketPingTimer){clearInterval(socketPingTimer);socketPingTimer=null}if(matchSocket){const old=matchSocket;matchSocket=null;try{old.close()}catch(e){}}}
 function connectMatchSocket(){if(!matchId)return;closeMatchSocket();const socketForMatch=matchId;const scheme=location.protocol==='https:'?'wss:':'ws:';const ws=new WebSocket(scheme+'//'+location.host+'/ws/match/'+socketForMatch);matchSocket=ws;ws.addEventListener('open',()=>{if(matchSocket!==ws)return;ws.send(JSON.stringify({init_data:telegramInitData()}));socketPingTimer=setInterval(()=>{if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'ping'}))},20000)});ws.addEventListener('message',ev=>{try{const d=JSON.parse(ev.data);if(d.type==='state'&&matchSocket===ws&&matchId===socketForMatch){lastMatchUpdate=d.updated_at||lastMatchUpdate;renderMatch(d);if(d.status==='finished'&&poll){clearInterval(poll);poll=null}}}catch(e){console.warn('Realtime message error',e)}});ws.addEventListener('close',()=>{if(matchSocket===ws){matchSocket=null;if(socketPingTimer){clearInterval(socketPingTimer);socketPingTimer=null}}if(matchId===socketForMatch&&document.getElementById('match')&&!document.getElementById('match').classList.contains('hidden')){reconnectTimer=setTimeout(()=>{reconnectTimer=null;if(matchId===socketForMatch)connectMatchSocket()},2000)}})}
