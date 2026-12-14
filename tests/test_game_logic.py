@@ -148,6 +148,15 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
         finally:
             main.DEV_MODE, main.PUBLIC_URL = old_mode, old_url
 
+    def test_mini_app_buttons_and_element_references_resolve(self):
+        import re
+        functions = set(re.findall(r'(?:async\\s+)?function\\s+([A-Za-z_$][\\w$]*)\\s*\\(', main.HTML))
+        handlers = set(re.findall(r'onclick="([A-Za-z_$][\\w$]*)\\s*\\(', main.HTML))
+        self.assertFalse(handlers - functions, f"Undefined click handlers: {handlers - functions}")
+        ids = set(re.findall(r'\\bid="([^"]+)"', main.HTML))
+        lookups = set(re.findall(r'getElementById\\([\'"]([^\'"]+)[\'"]\\)', main.HTML))
+        self.assertFalse(lookups - ids, f"Missing HTML element IDs: {lookups - ids}")
+
     def test_api_routes_use_explicit_telegram_auth_header(self):
         schema = main.app.openapi()
         protected = [path for path in schema["paths"] if path.startswith("/api/")]
