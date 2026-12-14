@@ -766,9 +766,21 @@ class RoomJoinRequest(BaseModel):
     code: str
 
 
+@app.on_event("startup")
+def initialize_database_on_startup():
+    # Also initialize when deployed as "uvicorn main:app", not only via python main.py.
+    init_db()
+
+
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "gamehub"}
+    try:
+        with closing(db()) as con:
+            con.execute("SELECT 1").fetchone()
+        return {"ok": True, "service": "gamehub", "database": "ok"}
+    except sqlite3.Error:
+        log.exception("GAMEHUB database health check failed")
+        raise HTTPException(503, "База данных временно недоступна")
 
 
 @app.get("/", response_class=HTMLResponse)
