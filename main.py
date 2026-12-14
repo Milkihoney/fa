@@ -829,14 +829,14 @@ def index():
 
 
 @app.get("/api/me")
-async def api_me(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+async def api_me(x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"), x_demo_user: str | None = Header(default=None, alias="X-Demo-User")):
     user = await current_user(x_telegram_init_data, x_demo_user)
     profile = get_user(user["id"])
     return {"user": user, "profile": profile}
 
 
 @app.get("/api/lobby")
-async def api_lobby(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+async def api_lobby(x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"), x_demo_user: str | None = Header(default=None, alias="X-Demo-User")):
     await current_user(x_telegram_init_data, x_demo_user)
     with closing(db()) as con:
         counts = {}
@@ -849,7 +849,7 @@ async def api_lobby(x_telegram_init_data: str | None = Header(default=None), x_d
 
 
 @app.post("/api/solo/start")
-async def api_solo_start(payload: QueueRequest, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+async def api_solo_start(payload: QueueRequest, x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"), x_demo_user: str | None = Header(default=None, alias="X-Demo-User")):
     user = await current_user(x_telegram_init_data, x_demo_user)
     game = payload.game
     if game != "words" and game not in GEO_MODES:
@@ -873,7 +873,7 @@ async def api_solo_start(payload: QueueRequest, x_telegram_init_data: str | None
 
 
 @app.post("/api/rooms/create")
-async def api_room_create(payload: RoomCreateRequest, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+async def api_room_create(payload: RoomCreateRequest, x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"), x_demo_user: str | None = Header(default=None, alias="X-Demo-User")):
     user = await current_user(x_telegram_init_data, x_demo_user)
     if payload.game != "words" and payload.game not in GEO_MODES:
         raise HTTPException(400, "Комнаты доступны для дуэлей: Слова и география")
@@ -900,7 +900,7 @@ async def api_room_create(payload: RoomCreateRequest, x_telegram_init_data: str 
 
 
 @app.post("/api/rooms/join")
-async def api_room_join(payload: RoomJoinRequest, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+async def api_room_join(payload: RoomJoinRequest, x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"), x_demo_user: str | None = Header(default=None, alias="X-Demo-User")):
     user = await current_user(x_telegram_init_data, x_demo_user)
     code = re.sub(r"[^A-Z0-9]", "", payload.code.upper())[:6]
     if len(code) != 6:
@@ -928,7 +928,7 @@ async def api_room_join(payload: RoomJoinRequest, x_telegram_init_data: str | No
 
 
 @app.get("/api/rooms/{code}")
-async def api_room_status(code: str, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+async def api_room_status(code: str, x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"), x_demo_user: str | None = Header(default=None, alias="X-Demo-User")):
     user = await current_user(x_telegram_init_data, x_demo_user)
     code = re.sub(r"[^A-Z0-9]", "", code.upper())[:6]
     with closing(db()) as con:
@@ -943,7 +943,7 @@ async def api_room_status(code: str, x_telegram_init_data: str | None = Header(d
 
 
 @app.post("/api/rooms/{code}/cancel")
-async def api_room_cancel(code: str, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+async def api_room_cancel(code: str, x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"), x_demo_user: str | None = Header(default=None, alias="X-Demo-User")):
     user = await current_user(x_telegram_init_data, x_demo_user)
     code = re.sub(r"[^A-Z0-9]", "", code.upper())[:6]
     with closing(db()) as con:
@@ -961,7 +961,7 @@ async def api_room_cancel(code: str, x_telegram_init_data: str | None = Header(d
 
 
 @app.post("/api/queue/join")
-async def queue_join(payload: QueueRequest, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+async def queue_join(payload: QueueRequest, x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"), x_demo_user: str | None = Header(default=None, alias="X-Demo-User")):
     user = await current_user(x_telegram_init_data, x_demo_user)
     game = payload.game
     if game not in ("words", *GEO_MODES.keys(), "mafia"):
@@ -984,7 +984,7 @@ async def queue_join(payload: QueueRequest, x_telegram_init_data: str | None = H
 
 
 @app.post("/api/queue/random")
-async def queue_random(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+async def queue_random(x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"), x_demo_user: str | None = Header(default=None, alias="X-Demo-User")):
     user = await current_user(x_telegram_init_data, x_demo_user)
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")
@@ -1013,7 +1013,7 @@ async def queue_random(x_telegram_init_data: str | None = Header(default=None), 
 
 
 @app.get("/api/queue/status")
-async def queue_status(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+async def queue_status(x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"), x_demo_user: str | None = Header(default=None, alias="X-Demo-User")):
     user = await current_user(x_telegram_init_data, x_demo_user)
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")
@@ -1033,7 +1033,7 @@ async def queue_status(x_telegram_init_data: str | None = Header(default=None), 
 
 
 @app.post("/api/queue/leave")
-async def queue_leave(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+async def queue_leave(x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"), x_demo_user: str | None = Header(default=None, alias="X-Demo-User")):
     user = await current_user(x_telegram_init_data, x_demo_user)
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")
@@ -1043,7 +1043,7 @@ async def queue_leave(x_telegram_init_data: str | None = Header(default=None), x
 
 
 @app.get("/api/match/{match_id}")
-async def api_match(match_id: str, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+async def api_match(match_id: str, x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"), x_demo_user: str | None = Header(default=None, alias="X-Demo-User")):
     user = await current_user(x_telegram_init_data, x_demo_user)
     with closing(db()) as con:
         con.execute("BEGIN")
@@ -1070,7 +1070,7 @@ async def api_match(match_id: str, x_telegram_init_data: str | None = Header(def
 
 
 @app.post("/api/match/{match_id}/action")
-async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"), x_demo_user: str | None = Header(default=None, alias="X-Demo-User")):
     user = await current_user(x_telegram_init_data, x_demo_user)
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")
