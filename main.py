@@ -296,7 +296,7 @@ def valid_word(word: str) -> bool:
     if zipf_frequency:
         try:
             # Include common verb forms as well as nouns/adjectives.
-            return zipf_frequency(w, "ru") >= 1.7
+            return zipf_frequency(w, "ru") >= 1.7 or w in FALLBACK_WORDS
         except Exception:
             pass
     return w in FALLBACK_WORDS
