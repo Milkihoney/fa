@@ -1088,7 +1088,7 @@ async def capitals_cmd(message: Message):
         con.execute("INSERT INTO chat_games(chat_id,game,state,updated_at) VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET game=excluded.game,state=excluded.state,updated_at=excluded.updated_at",
                     (message.chat.id, "capitals", json.dumps(state, ensure_ascii=False), time.time()))
         con.commit()
-    await message.answer(f"🌍 <b>Игра в столицы началась!</b>\nНазовите столицу страны: <b>{html.escape(country)}</b>.\nПишите ответ прямо в чат. За правильный ответ — 1 очко. Один игрок не может отвечать два раза подряд. /stopgame — остановить.", parse_mode="HTML")
+    await message.answer(f"🌍 <b>Игра в столицы началась!</b>\nНазовите столицу страны: <b>{html.escape(country)}</b>.\nПишите ответ прямо в чат. За правильный ответ — 1 очко. Можно отвечать одному или по очереди. /stopgame — остановить.", parse_mode="HTML")
 
 
 @dp.message(Command("mafia"))
@@ -1370,9 +1370,7 @@ async def local_words_messages(message: Message):
             accepted = [normalize_capital(x) for x in CAPITALS[state["country"]]]
             if answer not in accepted:
                 return
-            if state.get("last_user") == message.from_user.id:
-                await message.reply("Дайте следующему игроку сделать ход 🙂")
-                return
+            # A single participant may solve several questions in a row.
             state["last_user"] = message.from_user.id
             state["scores"][str(message.from_user.id)] = state["scores"].get(str(message.from_user.id), 0) + 1
             country = state["country"]
