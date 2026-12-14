@@ -751,18 +751,6 @@ async def api_me(x_telegram_init_data: str | None = Header(default=None), x_demo
     return {"user": user, "profile": profile}
 
 
-@app.post("/api/global/words/join")
-async def api_global_words_join(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
-    user = await current_user(x_telegram_init_data, x_demo_user)
-    with closing(db()) as con:
-        con.execute("BEGIN IMMEDIATE")
-        mid = ensure_global_words_match(con)
-        add_global_player(con, mid, user["id"])
-        con.commit()
-    await broadcast_match(mid)
-    return {"status": "matched", "match_id": mid, "game": "words", "global": True}
-
-
 @app.get("/api/lobby")
 async def api_lobby(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
     await current_user(x_telegram_init_data, x_demo_user)
