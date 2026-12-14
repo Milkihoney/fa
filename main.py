@@ -686,12 +686,15 @@ async def queue_random(x_telegram_init_data: str | None = Header(default=None), 
         if existing:
             return {"status": "matched", "match_id": existing["id"], "game": existing["game"]}
         con.execute("DELETE FROM queues WHERE user_id=?", (user["id"],))
+        candidates = ["words", *GEO_MODES.keys(), "mafia"]
         counts = {}
-        for game in ("words", "capitals", "mafia"):
+        for game in candidates:
             n = con.execute("SELECT COUNT(*) n FROM queues WHERE game=?", (game,)).fetchone()["n"]
             counts[game] = n
-        # Choose the queue closest to a match; capitals and words both need one opponent.
-        game = max(("words", "capitals", "mafia"), key=lambda g: counts[g] / (4 if g == "mafia" else 1))
+        # Prefer modes where someone is already waiting; otherwise rotate through the full catalog.
+        waiting = [g for g in candidates if counts[g] > 0]
+        pool = waiting or candidates
+        game = max(pool, key=lambda g: counts[g] / (4 if g == "mafia" else 1))
         con.execute("INSERT INTO queues(game,user_id,joined_at) VALUES(?,?,?)", (game, user["id"], time.time()))
         maybe_make_matches(con, game)
         con.commit()
