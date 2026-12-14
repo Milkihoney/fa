@@ -123,7 +123,7 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
         import subprocess
         if not shutil.which("node"):
             self.skipTest("Node.js is not installed")
-        match = re.search(r"<script>\\s*(.*?)\\s*</script>", main.HTML, re.S)
+        match = re.search(r"<script>\s*(.*?)\s*</script>", main.HTML, re.S)
         self.assertIsNotNone(match, "Inline Mini App script not found")
         with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8") as script:
             script.write(match.group(1))
