@@ -653,7 +653,10 @@ async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_ini
                 con.execute("UPDATE matches SET state=?,updated_at=? WHERE id=?", (json.dumps(state, ensure_ascii=False), time.time(), match_id))
         else:
             action = payload.action
-            target = int(payload.value or 0)
+            try:
+                target = int(payload.value or 0)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Неверная цель")
             if target not in state["players"]:
                 raise HTTPException(400, "Неверная цель")
             if user["id"] not in state["alive"]:
@@ -675,6 +678,8 @@ async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_ini
             else:
                 if action != "vote":
                     raise HTTPException(400, "Сейчас идёт дневное голосование")
+                if target == user["id"]:
+                    raise HTTPException(400, "Нельзя голосовать за себя")
                 state["votes"][str(user["id"])] = target
                 if len(state["votes"]) >= len(state["alive"]):
                     resolve_mafia(con, row, state)
