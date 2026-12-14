@@ -1043,9 +1043,6 @@ async def local_words_messages(message: Message):
             return
         game = row["game"]
         state = json.loads(row["state"])
-        if state.get("last_user") == message.from_user.id:
-            await message.reply("Дайте следующему игроку сделать ход 🙂")
-            return
         if game == "words":
             word = normalize_word(message.text.strip())
             if not word:
@@ -1060,6 +1057,9 @@ async def local_words_messages(message: Message):
             if not word.startswith(expected):
                 await message.reply(f"Нужно слово на букву {expected.upper()}.")
                 return
+            if state.get("last_user") == message.from_user.id:
+                await message.reply("Дайте следующему игроку сделать ход 🙂")
+                return
             state["last_user"] = message.from_user.id
             state["word"] = word
             state["used"].append(word)
@@ -1070,6 +1070,9 @@ async def local_words_messages(message: Message):
             answer = normalize_capital(message.text.strip())
             accepted = [normalize_capital(x) for x in CAPITALS[state["country"]]]
             if answer not in accepted:
+                return
+            if state.get("last_user") == message.from_user.id:
+                await message.reply("Дайте следующему игроку сделать ход 🙂")
                 return
             state["last_user"] = message.from_user.id
             state["scores"][str(message.from_user.id)] = state["scores"].get(str(message.from_user.id), 0) + 1
