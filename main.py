@@ -410,7 +410,7 @@ def apply_chat_capitals_state(state: dict[str, Any], user_id: int, answer: str, 
     state["round"] = state.get("round", 1) + 1
     if remaining:
         state["country"] = random.choice(remaining)
-        return True, f"🌍 Верно, {html.escape(display_name)}! <b>{html.escape(country)}</b> — <b>{html.escape(answer)}</b>.\\nСледующая страна: <b>{html.escape(state['country'])}</b>."
+        return True, f"🌍 Верно, {html.escape(display_name)}! <b>{html.escape(country)}</b> — <b>{html.escape(answer)}</b>.\nСледующая страна: <b>{html.escape(state['country'])}</b>."
     return True, "🏁 Все страны пройдены! Игра окончена."
 
 def next_letter(word: str) -> str:
@@ -1145,7 +1145,7 @@ async def start_cmd(message: Message):
 
 @dp.message(Command("games"))
 async def games_cmd(message: Message):
-    await message.answer("🎮 <b>GAMEHUB</b>\\n/words — общая партия в слова в этом чате\\n/capitals — столицы на скорость в этом чате\\n/mafia — создать комнату Мафии\\n/joinmafia — войти в комнату\\n/players — список игроков и ID\\n/startmafia — начать Мафию (от 5 игроков)\\n/stopgame — остановить игру\\n\\nКомнаты и соло — в Mini App.", parse_mode="HTML", reply_markup=webapp_keyboard())
+    await message.answer("🎮 <b>GAMEHUB</b>\n/words — общая партия в слова в этом чате\n/capitals — столицы на скорость в этом чате\n/mafia — создать комнату Мафии\n/joinmafia — войти в комнату\n/players — список игроков и ID\n/startmafia — начать Мафию (от 5 игроков)\n/stopgame — остановить игру\n\nКомнаты и соло — в Mini App.", parse_mode="HTML", reply_markup=webapp_keyboard())
 
 @dp.message(Command("words"))
 async def words_cmd(message: Message):
@@ -1171,7 +1171,7 @@ async def words_cmd(message: Message):
             con.execute("INSERT INTO chat_games(chat_id,game,state,updated_at) VALUES(?,?,?,?)",
                         (message.chat.id, "words", json.dumps(state, ensure_ascii=False), time.time()))
         con.commit()
-    await message.answer(f"🔤 <b>Публичная игра в слова!</b>\\nНачальное слово: <b>{html.escape(state['word'].upper())}</b>\\nСледующая буква: <b>{next_letter(state['word'])}</b>\\n\\nВсе играют в одной партии этого чата. Пиши существительное на нужную букву. Повторы и глаголы запрещены; два раза подряд ходить нельзя. /stopgame — остановить.", parse_mode="HTML")
+    await message.answer(f"🔤 <b>Публичная игра в слова!</b>\nНачальное слово: <b>{html.escape(state['word'].upper())}</b>\nСледующая буква: <b>{next_letter(state['word'])}</b>\n\nВсе играют в одной партии этого чата. Пиши существительное на нужную букву. Повторы и глаголы запрещены; два раза подряд ходить нельзя. /stopgame — остановить.", parse_mode="HTML")
 
 @dp.message(Command("capitals"))
 async def capitals_cmd(message: Message):
@@ -1191,7 +1191,7 @@ async def capitals_cmd(message: Message):
         con.execute("INSERT INTO chat_games(chat_id,game,state,updated_at) VALUES(?,?,?,?)",
                     (message.chat.id, "capitals", json.dumps(state, ensure_ascii=False), time.time()))
         con.commit()
-    await message.answer(f"🌍 <b>Столицы на скорость!</b>\\nНазовите столицу страны: <b>{html.escape(country)}</b>.\\nКто первым ответит правильно — получает очко, и сразу появляется следующий вопрос. /stopgame — остановить.", parse_mode="HTML")
+    await message.answer(f"🌍 <b>Столицы на скорость!</b>\nНазовите столицу страны: <b>{html.escape(country)}</b>.\nКто первым ответит правильно — получает очко, и сразу появляется следующий вопрос. /stopgame — остановить.", parse_mode="HTML")
 
 @dp.message(Command("mafia"))
 async def mafia_cmd(message: Message):
@@ -1468,12 +1468,17 @@ async def local_words_messages(message: Message):
                 con.rollback()
                 await message.reply(error)
                 return
-            reply = f"✅ {html.escape(message.from_user.first_name)}: <b>{html.escape(state['word'].upper())}</b>\\nСледующая буква: <b>{next_letter(state['word'])}</b>."
+            reply = f"✅ {html.escape(message.from_user.first_name)}: <b>{html.escape(state['word'].upper())}</b>\nСледующая буква: <b>{next_letter(state['word'])}</b>."
             con.execute("UPDATE chat_games SET state=?,updated_at=? WHERE chat_id=?",
                         (json.dumps(state, ensure_ascii=False), time.time(), message.chat.id))
         else:
             con.rollback()
             return
+        if state.get("scores"):
+            names = {str(item.get("user")): item.get("name", "Игрок") for item in state.get("history", [])}
+            ranking = sorted(state["scores"].items(), key=lambda item: item[1], reverse=True)[:5]
+            score_text = " · ".join(f"{html.escape(names.get(uid, 'Игрок'))}: {score}" for uid, score in ranking)
+            reply += f"\n🏆 Счёт: {score_text}"
         con.commit()
     await message.reply(reply, parse_mode="HTML")
 
