@@ -23,7 +23,7 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
         self.temp_dir.cleanup()
 
 
-    def _signed_init_data(self, token="unit-test-token", user=None, auth_date=None):
+    def _signed_init_data(self, token="unit-test-token", user=None, auth_date=None, signature=None):
         from urllib.parse import urlencode
         import hashlib
         import hmac
@@ -32,6 +32,8 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
             "query_id": "AAExample",
             "user": json.dumps(user or {"id": 812345, "first_name": "Тест"}, ensure_ascii=False, separators=(",", ":")),
         }
+        if signature is not None:
+            params["signature"] = signature
         check = "\n".join(f"{key}={value}" for key, value in sorted(params.items()))
         secret = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
         params["hash"] = hmac.new(secret, check.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -64,13 +66,18 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
         finally:
             main.BOT_TOKEN = old_token
 
-    def test_telegram_init_data_ignores_optional_ed25519_signature_field(self):
+    def test_telegram_init_data_includes_optional_signature_in_bot_hmac(self):
         old_token = main.BOT_TOKEN
         try:
             main.BOT_TOKEN = "unit-test-token"
-            signed = self._signed_init_data() + "&signature=optional-signature"
+            signed = self._signed_init_data(signature="optional-signature")
             result = main.verify_init_data(signed)
             self.assertEqual(result["id"], 812345)
+
+            tampered = signed.replace("optional-signature", "changed-signature")
+            with self.assertRaises(main.HTTPException) as error:
+                main.verify_init_data(tampered)
+            self.assertIn("bad_hash", error.exception.detail)
         finally:
             main.BOT_TOKEN = old_token
 
