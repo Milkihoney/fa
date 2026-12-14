@@ -784,6 +784,7 @@ async def words_cmd(message: Message):
         await message.answer("Локальная игра в слова запускается в групповом чате. Глобальная доступна в приложении.", reply_markup=webapp_keyboard())
         return
     with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
         existing = con.execute("SELECT game,state FROM chat_games WHERE chat_id=?", (message.chat.id,)).fetchone()
         if existing:
             old_state = json.loads(existing["state"])
@@ -806,6 +807,7 @@ async def capitals_cmd(message: Message):
     state = {"country": country, "used": [country], "scores": {}, "round": 1, "last_user": None,
              "owner": message.from_user.id, "created_at": time.time()}
     with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
         existing = con.execute("SELECT game,state FROM chat_games WHERE chat_id=?", (message.chat.id,)).fetchone()
         if existing:
             await message.answer("В этом чате уже идёт игра. Остановить или заменить её может только создатель: /stopgame.")
@@ -822,6 +824,7 @@ async def mafia_cmd(message: Message):
         await message.answer("Мафия запускается в группе. Глобальные комнаты доступны в Mini App.", reply_markup=webapp_keyboard())
         return
     with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
         existing = con.execute("SELECT game FROM chat_games WHERE chat_id=?", (message.chat.id,)).fetchone()
         if existing:
             await message.answer("В этом чате уже идёт игра. Сначала её должен завершить создатель: /stopgame.")
@@ -917,6 +920,7 @@ async def stop_game_cmd(message: Message):
     if not message.chat or message.chat.type == "private":
         return
     with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
         row = con.execute("SELECT game,state FROM chat_games WHERE chat_id=?", (message.chat.id,)).fetchone()
         if not row:
             await message.answer("В этом чате сейчас нет активной игры.")
