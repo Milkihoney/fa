@@ -698,6 +698,8 @@ async def api_solo_start(payload: QueueRequest, x_telegram_init_data: str | None
         existing = active_match_for(con, user["id"])
         if existing:
             return {"status": "matched", "match_id": existing["id"], "game": existing["game"]}
+        con.execute("DELETE FROM queues WHERE user_id=?", (user["id"],))
+        con.execute("UPDATE game_rooms SET status='cancelled' WHERE host_id=? AND status='waiting'", (user["id"],))
         mid = create_match(con, game, [user["id"], -1])
         row = con.execute("SELECT * FROM matches WHERE id=?", (mid,)).fetchone()
         state = json.loads(row["state"])
@@ -718,6 +720,7 @@ async def api_room_create(payload: RoomCreateRequest, x_telegram_init_data: str 
         con.execute("BEGIN IMMEDIATE")
         if active_match_for(con, user["id"]):
             raise HTTPException(409, "Сначала завершите текущий матч")
+        con.execute("DELETE FROM queues WHERE user_id=?", (user["id"],))
         con.execute("DELETE FROM game_rooms WHERE status='waiting' AND expires_at<?", (time.time(),))
         con.execute("UPDATE game_rooms SET status='cancelled' WHERE host_id=? AND status='waiting'", (user["id"],))
         code = None
@@ -754,6 +757,7 @@ async def api_room_join(payload: RoomJoinRequest, x_telegram_init_data: str | No
             con.execute("UPDATE game_rooms SET status='cancelled' WHERE code=?", (code,))
             con.commit()
             raise HTTPException(409, "Создатель комнаты уже начал другую игру")
+        con.execute("DELETE FROM queues WHERE user_id IN (?,?)", (int(room["host_id"]), user["id"]))
         mid = create_match(con, room["game"], [int(room["host_id"]), user["id"]])
         con.execute("UPDATE game_rooms SET guest_id=?,status='started',match_id=? WHERE code=? AND status='waiting'",
                     (user["id"], mid, code))
@@ -807,6 +811,7 @@ async def queue_join(payload: QueueRequest, x_telegram_init_data: str | None = H
         if existing:
             return {"status": "matched", "match_id": existing["id"], "game": existing["game"]}
         con.execute("DELETE FROM queues WHERE user_id=?", (user["id"],))
+        con.execute("UPDATE game_rooms SET status='cancelled' WHERE host_id=? AND status='waiting'", (user["id"],))
         con.execute("INSERT INTO queues(game,user_id,joined_at) VALUES(?,?,?)", (game, user["id"], time.time()))
         maybe_make_matches(con, game)
         con.commit()
@@ -826,6 +831,7 @@ async def queue_random(x_telegram_init_data: str | None = Header(default=None), 
         if existing:
             return {"status": "matched", "match_id": existing["id"], "game": existing["game"]}
         con.execute("DELETE FROM queues WHERE user_id=?", (user["id"],))
+        con.execute("UPDATE game_rooms SET status='cancelled' WHERE host_id=? AND status='waiting'", (user["id"],))
         candidates = ["words", *GEO_MODES.keys(), "mafia"]
         counts = {}
         for game in candidates:
