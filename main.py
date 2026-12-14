@@ -987,11 +987,18 @@ async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_ini
         if row["game"] == "words":
             if payload.action != "word":
                 raise HTTPException(400, "Неизвестное действие")
-            if state["players"][state["turn"]] != user["id"]:
+            if state.get("global_mode"):
+                if user["id"] not in state["players"]:
+                    raise HTTPException(403, "Сначала присоединитесь к общей игре")
+                if state.get("last_user") == user["id"]:
+                    raise HTTPException(409, "Дождитесь хода другого участника")
+            elif state["players"][state["turn"]] != user["id"]:
                 raise HTTPException(400, "Сейчас ход другого игрока")
             word = normalize_word(str(payload.value or ""))
             if not valid_word(word):
                 raise HTTPException(400, "Такое слово не найдено в словаре")
+            if word in state.get("used", []):
+                raise HTTPException(409, "Это слово уже использовали в этой партии")
             expected = next_letter(state["word"]).lower()
             if not word.startswith(expected):
                 raise HTTPException(400, f"Нужно слово на букву {expected.upper()}")
@@ -999,13 +1006,20 @@ async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_ini
             state["used"].append(word)
             state["scores"][str(user["id"])] += max(1, len(word))
             state["history"].append({"user": user["id"], "name": user_name(user["id"]), "word": word})
+            state["last_user"] = user["id"]
             state["round"] += 1
-            state["turn"] = (state["turn"] + 1) % len(state["players"])
-            state["deadline"] = time.time() + TURN_SECONDS
-            if state["round"] > 12:
+            if state.get("global_mode"):
+                state["turn"] = 0
+                state["deadline"] = None
+                con.execute("UPDATE matches SET state=?,updated_at=? WHERE id=?",
+                            (json.dumps(state, ensure_ascii=False), time.time(), match_id))
+            else:
+                state["turn"] = (state["turn"] + 1) % len(state["players"])
+                state["deadline"] = time.time() + TURN_SECONDS
+            if not state.get("global_mode") and state["round"] > 12:
                 winner = max(state["players"], key=lambda x: state["scores"][str(x)])
                 finish_match(con, row, state, winner)
-            else:
+            elif not state.get("global_mode"):
                 if state["players"][state["turn"]] < 0:
                     apply_word_bot_turn(state)
                 if state.get("finished"):
