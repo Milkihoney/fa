@@ -135,10 +135,14 @@ async def match_websocket(websocket: WebSocket, match_id: str):
 
 # ----------------------------- Database ------------------------------------
 def db() -> sqlite3.Connection:
-    con = sqlite3.connect(DATABASE_PATH, timeout=15)
+    database_path = DATABASE_PATH or "gamehub.sqlite3"
+    parent = os.path.dirname(os.path.abspath(database_path))
+    os.makedirs(parent, exist_ok=True)
+    con = sqlite3.connect(database_path, timeout=30)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA foreign_keys=ON")
+    con.execute("PRAGMA busy_timeout=30000")
+    con.execute("PRAGMA synchronous=NORMAL")
     return con
 
 
@@ -187,9 +191,28 @@ def init_db() -> None:
             PRIMARY KEY(chat_id,user_id)
         );
         """)
+        # WAL is a database-level setting; set it once during initialization,
+        # not on every request/connection (which can itself contend for a write lock).
+        con.execute("PRAGMA journal_mode=WAL")
         columns = {r["name"] for r in con.execute("PRAGMA table_info(users)").fetchall()}
-        if "capitals_rating" not in columns:
-            con.execute("ALTER TABLE users ADD COLUMN capitals_rating INTEGER NOT NULL DEFAULT 1000")
+        migrations = {
+            "username": "TEXT NOT NULL DEFAULT ''",
+            "xp": "INTEGER NOT NULL DEFAULT 0",
+            "words_rating": "INTEGER NOT NULL DEFAULT 1000",
+            "capitals_rating": "INTEGER NOT NULL DEFAULT 1000",
+            "mafia_rating": "INTEGER NOT NULL DEFAULT 1000",
+            "wins": "INTEGER NOT NULL DEFAULT 0",
+            "losses": "INTEGER NOT NULL DEFAULT 0",
+            "created_at": "REAL NOT NULL DEFAULT 0",
+        }
+        for column, definition in migrations.items():
+            if column not in columns:
+                con.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
+        con.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_queues_game_joined ON queues(game, joined_at);
+        CREATE INDEX IF NOT EXISTS idx_matches_game_status ON matches(game, status);
+        CREATE INDEX IF NOT EXISTS idx_match_players_user ON match_players(user_id, match_id);
+        """)
         con.commit()
 
 
