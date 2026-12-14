@@ -886,7 +886,7 @@ async def api_room_create(payload: RoomCreateRequest, x_telegram_init_data: str 
         con.execute("UPDATE game_rooms SET status='cancelled' WHERE host_id=? AND status='waiting'", (user["id"],))
         code = None
         for _ in range(10):
-            candidate = "".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=6))
+            candidate = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(6))
             if not con.execute("SELECT 1 FROM game_rooms WHERE code=?", (candidate,)).fetchone():
                 code = candidate
                 break
@@ -1669,7 +1669,10 @@ async def run_all():
         raise RuntimeError("PUBLIC_URL должен быть публичным HTTPS-адресом Telegram Mini App")
     config = uvicorn.Config(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")), log_level="info", proxy_headers=True)
     server = uvicorn.Server(config)
-    await asyncio.gather(server.serve(), dp.start_polling(bot))
+    try:
+        await asyncio.gather(server.serve(), dp.start_polling(bot))
+    finally:
+        await bot.session.close()
 
 
 if __name__ == "__main__":
