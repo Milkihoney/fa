@@ -474,8 +474,12 @@ def finish_match(con: sqlite3.Connection, row: sqlite3.Row, state: dict[str, Any
     con.execute("UPDATE matches SET status='finished',state=?,updated_at=? WHERE id=?",
                 (json.dumps(state, ensure_ascii=False), time.time(), row["id"]))
     rating_col = {"words": "words_rating", "capitals": "capitals_rating", "capitals_world": "capitals_rating", "capitals_europe": "capitals_rating", "capitals_africa": "capitals_rating", "cities_russia": "capitals_rating", "cities_world": "capitals_rating", "mafia": "mafia_rating"}.get(row["game"], "words_rating")
+    solo_match = any(int(uid) < 0 for uid in state.get("players", []))
     for uid in state.get("players", []):
         if int(uid) <= 0:
+            continue
+        if solo_match:
+            con.execute("UPDATE users SET xp=xp+10 WHERE id=?", (int(uid),))
             continue
         if row["game"] == "mafia" and winning_team:
             is_mafia = state.get("roles", {}).get(str(uid)) == "мафия"
@@ -546,6 +550,40 @@ def resolve_mafia(con: sqlite3.Connection, row: sqlite3.Row, state: dict[str, An
         state["night"] = {}
         state["deadline"] = time.time() + 60
         state["log"].append("Наступила ночь. Роли выполняют свои действия.")
+
+
+def apply_word_bot_turn(state: dict[str, Any]) -> None:
+    """Play one deterministic, dictionary-backed bot turn without an external AI."""
+    if state.get("finished") or state["players"][state["turn"]] >= 0:
+        return
+    required = next_letter(state["word"]).lower()
+    candidates = sorted({normalize_word(w) for w in FALLBACK_WORDS
+                         if normalize_word(w).startswith(required) and valid_word(w)})
+    if not candidates:
+        winner = next((int(uid) for uid in state["players"] if int(uid) > 0), None)
+        state["finished"] = True
+        state["winner"] = winner
+        state["deadline"] = None
+        return
+    difficulty = state.get("bot_difficulty", "medium")
+    if difficulty == "hard":
+        word = max(candidates, key=lambda w: (len(w), w))
+    elif difficulty == "medium":
+        long_words = [w for w in candidates if len(w) >= 5]
+        word = random.choice(long_words or candidates)
+    else:
+        word = random.choice(candidates)
+    state["word"] = word
+    state["used"].append(word)
+    state["scores"]["-1"] = state["scores"].get("-1", 0) + len(word)
+    state["history"].append({"user": -1, "name": "GAMEHUB Бот", "word": word})
+    state["round"] += 1
+    state["turn"] = 0
+    state["deadline"] = time.time() + TURN_SECONDS
+    if state["round"] > 12:
+        state["winner"] = max(state["players"], key=lambda uid: state["scores"].get(str(uid), 0))
+        state["finished"] = True
+        state["deadline"] = None
 
 
 def apply_geo_bot_turn(state: dict[str, Any], game: str) -> None:
@@ -653,8 +691,8 @@ async def api_lobby(x_telegram_init_data: str | None = Header(default=None), x_d
 async def api_solo_start(payload: QueueRequest, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
     user = await current_user(x_telegram_init_data, x_demo_user)
     game = payload.game
-    if game not in GEO_MODES:
-        raise HTTPException(400, "Соло с ботом пока доступно для географических режимов")
+    if game != "words" and game not in GEO_MODES:
+        raise HTTPException(400, "Этот режим пока нельзя запустить с ботом")
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")
         existing = active_match_for(con, user["id"])
@@ -665,6 +703,7 @@ async def api_solo_start(payload: QueueRequest, x_telegram_init_data: str | None
         state = json.loads(row["state"])
         difficulty = payload.difficulty if payload.difficulty in ("easy", "medium", "hard") else "medium"
         state["bot_difficulty"] = difficulty
+        state["solo"] = True
         con.execute("UPDATE matches SET state=?,updated_at=? WHERE id=?", (json.dumps(state, ensure_ascii=False), time.time(), mid))
         con.commit()
     return {"status": "matched", "match_id": mid, "game": game}
@@ -711,6 +750,10 @@ async def api_room_join(payload: RoomJoinRequest, x_telegram_init_data: str | No
             raise HTTPException(400, "Нельзя присоединиться к собственной комнате с того же аккаунта")
         if active_match_for(con, user["id"]):
             raise HTTPException(409, "Сначала завершите текущий матч")
+        if active_match_for(con, int(room["host_id"])):
+            con.execute("UPDATE game_rooms SET status='cancelled' WHERE code=?", (code,))
+            con.commit()
+            raise HTTPException(409, "Создатель комнаты уже начал другую игру")
         mid = create_match(con, room["game"], [int(room["host_id"]), user["id"]])
         con.execute("UPDATE game_rooms SET guest_id=?,status='started',match_id=? WHERE code=? AND status='waiting'",
                     (user["id"], mid, code))
@@ -873,7 +916,7 @@ async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_ini
         state = json.loads(row["state"])
         # Enforce deadlines at the mutation boundary, not only when clients poll state.
         if state.get("deadline") and time.time() > state["deadline"]:
-            if row["game"] in ("words", "capitals"):
+            if row["game"] == "words" or row["game"] in GEO_MODES:
                 loser = state["players"][state["turn"]]
                 winner = next((x for x in state["players"] if x != loser), None)
                 finish_match(con, row, state, winner)
@@ -893,8 +936,6 @@ async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_ini
             word = normalize_word(str(payload.value or ""))
             if not valid_word(word):
                 raise HTTPException(400, "Такое слово не найдено в словаре")
-            if word in state["used"]:
-                raise HTTPException(400, "Это слово уже использовали")
             expected = next_letter(state["word"]).lower()
             if not word.startswith(expected):
                 raise HTTPException(400, f"Нужно слово на букву {expected.upper()}")
@@ -909,7 +950,12 @@ async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_ini
                 winner = max(state["players"], key=lambda x: state["scores"][str(x)])
                 finish_match(con, row, state, winner)
             else:
-                con.execute("UPDATE matches SET state=?,updated_at=? WHERE id=?", (json.dumps(state, ensure_ascii=False), time.time(), match_id))
+                if state["players"][state["turn"]] < 0:
+                    apply_word_bot_turn(state)
+                if state.get("finished"):
+                    finish_match(con, row, state, state["winner"])
+                else:
+                    con.execute("UPDATE matches SET state=?,updated_at=? WHERE id=?", (json.dumps(state, ensure_ascii=False), time.time(), match_id))
         elif row["game"] in GEO_MODES:
             if payload.action != "geo_answer":
                 raise HTTPException(400, "Неизвестное действие")
@@ -1362,7 +1408,7 @@ button,input{font:inherit}button{border:1px solid transparent;border-radius:15px
 .title{font-size:21px;font-weight:850;letter-spacing:-.035em;margin:24px 2px 10px}.stat{font-size:25px;font-weight:850;letter-spacing:-.04em}.inputrow{display:flex;gap:9px;margin-top:12px}.inputrow input{min-width:0;flex:1;background:#0d1422;border:1px solid var(--line);border-radius:15px;padding:14px 15px;color:white}.inputrow input:focus{border-color:rgba(161,143,255,.75);box-shadow:0 0 0 3px rgba(146,120,255,.13);outline:0}.player{padding:13px 2px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}.player:last-child{border-bottom:0}.pill{display:inline-flex;align-items:center;background:rgba(133,153,194,.12);border:1px solid rgba(153,172,212,.12);border-radius:99px;padding:6px 11px;font-size:11px;color:#c1cce2;font-weight:650;white-space:nowrap}.notice{color:var(--mint);min-height:22px;margin:10px 0;font-size:13px;font-weight:650}.word{font-size:clamp(34px,9vw,46px);letter-spacing:.07em;font-weight:950;margin:17px 0 9px;background:linear-gradient(100deg,#fff,#c5b9ff 65%,#9dcfff);-webkit-background-clip:text;background-clip:text;color:transparent}.log{font-size:13px;line-height:1.85;color:var(--muted)}.center{text-align:center}.spacer{height:13px}#matchContent .card{animation:rise .28s ease both}#queue .card{padding:30px 20px}#queueEmoji{display:inline-grid;place-items:center;width:76px;height:76px;border-radius:24px;background:rgba(146,120,255,.14);border:1px solid rgba(168,150,255,.2);margin-bottom:5px}#queueTitle{font-size:23px;letter-spacing:-.035em;margin:8px 0}#profile .card .grid>div{padding:10px 12px;background:rgba(130,151,195,.07);border:1px solid var(--line);border-radius:15px}#online{color:#9fe9d2}
 @keyframes rise{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:translateY(0)}}@media(max-width:420px){.wrap{padding:16px 13px 105px}.top{margin-bottom:22px}.hero{padding:22px 18px}.hero h2{font-size:24px}.game{min-height:132px;padding:15px}.card{padding:16px;border-radius:20px}.title{margin-top:21px}.tabs{border-radius:18px 18px 0 0}}@media(prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
 </style></head><body><div class="wrap"><header class="top"><div><div class="brand">GAMEHUB</div><div class="muted small">Играй вместе</div></div><div class="pill" id="online">Загрузка…</div></header>
-<section id="home"><div class="card hero"><div class="muted small">ТВОЯ ИГРОВАЯ ЭКОСИСТЕМА</div><h2>Во что сыграем?</h2><div class="muted">Случайная игра или конкретный режим — выбирай сам.</div><div class="spacer"></div><button style="width:100%" onclick="randomGame()">🎲 Найти случайную игру</button></div><div class="title">Выбрать игру</div><div class="grid"><button class="game" onclick="join('words')"><span class="emoji">🔤</span><b>Слова</b><small>Дуэли и словесные баталии</small></button><button class="game" onclick="join('capitals_world')"><span class="emoji">🌐</span><b>Столицы мира</b><small>Все регионы и континенты</small></button><button class="game" onclick="join('capitals_europe')"><span class="emoji">🇪🇺</span><b>Столицы Европы</b><small>Европейские страны</small></button><button class="game" onclick="join('capitals_africa')"><span class="emoji">🌍</span><b>Столицы Африки</b><small>Африканский континент</small></button><button class="game" onclick="join('cities_russia')"><span class="emoji">🏙️</span><b>Города России</b><small>Определи регион города</small></button><button class="game" onclick="join('cities_world')"><span class="emoji">🌎</span><b>Города мира</b><small>Определи страну города</small></button><button class="game" onclick="join('mafia')"><span class="emoji">🕵️</span><b>Мафия</b><small>Роли, ночь и голосование</small></button></div><div class="card"><div class="row"><b>Играть с другом</b><span class="pill">комнаты</span></div><p class="muted small">Создай комнату и отправь шестизначный код другу. Он сможет подключиться из своего Telegram.</p><select id="roomGame" style="width:100%;margin-bottom:10px"><option value="words">🔤 Слова</option><option value="capitals_world">🌐 Столицы мира</option><option value="capitals_europe">🇪🇺 Столицы Европы</option><option value="capitals_africa">🌍 Столицы Африки</option><option value="cities_russia">🏙️ Города России</option><option value="cities_world">🌎 Города мира</option></select><button style="width:100%" onclick="createRoom()">Создать комнату</button><div class="divider"></div><div class="row"><input id="roomCodeInput" placeholder="Код друга" maxlength="6" style="text-transform:uppercase"><button onclick="joinRoom()">Войти</button></div><div id="roomNotice" class="notice hidden"></div></div><div class="card"><div class="row"><b>Тренировка с ботом</b><span class="pill">соло</span></div><p class="muted small">Бот отвечает сразу. Выбери сложность и режим.</p><select id="botDifficulty" style="width:100%;margin-bottom:10px"><option value="easy">Лёгкий бот</option><option value="medium" selected>Средний бот</option><option value="hard">Сложный бот</option></select><div class="grid"><button class="secondary" onclick="solo('capitals_world')">🌐 Столицы мира</button><button class="secondary" onclick="solo('capitals_europe')">🇪🇺 Столицы Европы</button><button class="secondary" onclick="solo('capitals_africa')">🌍 Столицы Африки</button><button class="secondary" onclick="solo('cities_russia')">🏙️ Города России</button><button class="secondary" onclick="solo('cities_world')">🌎 Города мира</button></div></div><div class="card"><div class="row"><b>Активность платформы</b><span class="pill">сейчас</span></div><div class="row" style="margin-top:12px"><span class="muted">Слова · в очереди</span><b id="wq">—</b></div><div class="row" style="margin-top:8px"><span class="muted">Столицы · в очереди</span><b id="cq">—</b></div><div class="row" style="margin-top:8px"><span class="muted">Мафия · в очереди</span><b id="mq">—</b></div></div></section>
+<section id="home"><div class="card hero"><div class="muted small">ТВОЯ ИГРОВАЯ ЭКОСИСТЕМА</div><h2>Во что сыграем?</h2><div class="muted">Случайная игра или конкретный режим — выбирай сам.</div><div class="spacer"></div><button style="width:100%" onclick="randomGame()">🎲 Найти случайную игру</button></div><div class="title">Выбрать игру</div><div class="grid"><button class="game" onclick="join('words')"><span class="emoji">🔤</span><b>Слова</b><small>Дуэли и словесные баталии</small></button><button class="game" onclick="join('capitals_world')"><span class="emoji">🌐</span><b>Столицы мира</b><small>Все регионы и континенты</small></button><button class="game" onclick="join('capitals_europe')"><span class="emoji">🇪🇺</span><b>Столицы Европы</b><small>Европейские страны</small></button><button class="game" onclick="join('capitals_africa')"><span class="emoji">🌍</span><b>Столицы Африки</b><small>Африканский континент</small></button><button class="game" onclick="join('cities_russia')"><span class="emoji">🏙️</span><b>Города России</b><small>Определи регион города</small></button><button class="game" onclick="join('cities_world')"><span class="emoji">🌎</span><b>Города мира</b><small>Определи страну города</small></button><button class="game" onclick="join('mafia')"><span class="emoji">🕵️</span><b>Мафия</b><small>Роли, ночь и голосование</small></button></div><div class="card"><div class="row"><b>Играть с другом</b><span class="pill">комнаты</span></div><p class="muted small">Создай комнату и отправь шестизначный код другу. Он сможет подключиться из своего Telegram.</p><select id="roomGame" style="width:100%;margin-bottom:10px"><option value="words">🔤 Слова</option><option value="capitals_world">🌐 Столицы мира</option><option value="capitals_europe">🇪🇺 Столицы Европы</option><option value="capitals_africa">🌍 Столицы Африки</option><option value="cities_russia">🏙️ Города России</option><option value="cities_world">🌎 Города мира</option></select><button style="width:100%" onclick="createRoom()">Создать комнату</button><div class="divider"></div><div class="row"><input id="roomCodeInput" placeholder="Код друга" maxlength="6" style="text-transform:uppercase"><button onclick="joinRoom()">Войти</button></div><div id="roomNotice" class="notice hidden"></div></div><div class="card"><div class="row"><b>Тренировка с ботом</b><span class="pill">соло</span></div><p class="muted small">Бот отвечает сразу. Выбери сложность и режим.</p><button class="secondary" style="width:100%;margin-bottom:10px" onclick="solo('words')">🔤 Слова против бота</button><select id="botDifficulty" style="width:100%;margin-bottom:10px"><option value="easy">Лёгкий бот</option><option value="medium" selected>Средний бот</option><option value="hard">Сложный бот</option></select><div class="grid"><button class="secondary" onclick="solo('capitals_world')">🌐 Столицы мира</button><button class="secondary" onclick="solo('capitals_europe')">🇪🇺 Столицы Европы</button><button class="secondary" onclick="solo('capitals_africa')">🌍 Столицы Африки</button><button class="secondary" onclick="solo('cities_russia')">🏙️ Города России</button><button class="secondary" onclick="solo('cities_world')">🌎 Города мира</button></div></div><div class="card"><div class="row"><b>Активность платформы</b><span class="pill">сейчас</span></div><div class="row" style="margin-top:12px"><span class="muted">Слова · в очереди</span><b id="wq">—</b></div><div class="row" style="margin-top:8px"><span class="muted">Столицы · в очереди</span><b id="cq">—</b></div><div class="row" style="margin-top:8px"><span class="muted">Мафия · в очереди</span><b id="mq">—</b></div></div></section>
 <section id="queue" class="hidden"><div class="card center"><div class="big" id="queueEmoji">🔎</div><h2 id="queueTitle">Ищем игроков</h2><p class="muted" id="queueText">Подбираем соперников…</p><div class="notice" id="queueNotice"></div><button class="secondary" onclick="leaveQueue()">Отменить поиск</button></div></section>
 <section id="match" class="hidden"><div class="row"><button class="secondary" onclick="goHome()">← В лобби</button><span class="pill" id="matchType">Матч</span></div><div id="matchContent"></div></section>
 <section id="profile" class="hidden"><div class="title">Профиль</div><div class="card"><div class="big" id="profileName">Игрок</div><div class="muted" id="profileId"></div><div class="grid" style="margin-top:15px"><div><div class="muted small">Уровень</div><div class="stat" id="level">1</div></div><div><div class="muted small">Опыт</div><div class="stat" id="xp">0</div></div><div><div class="muted small">Победы</div><div class="stat" id="wins">0</div></div><div><div class="muted small">Поражения</div><div class="stat" id="losses">0</div></div></div></div><div class="card"><b>Рейтинги</b><div class="row" style="margin-top:12px"><span>🔤 Слова</span><b id="wrating">1000</b></div><div class="row" style="margin-top:8px"><span>🌍 Столицы</span><b id="crating">1000</b></div><div class="row" style="margin-top:8px"><span>🕵️ Мафия</span><b id="mrating">1000</b></div></div></section>
