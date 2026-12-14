@@ -21,7 +21,7 @@ import time
 import uuid
 from contextlib import closing
 from typing import Any
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlparse
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
@@ -299,9 +299,14 @@ def verify_init_data(init_data: str) -> dict[str, Any]:
         raise HTTPException(401, f"Не удалось проверить авторизацию Telegram ({reason})")
 
 
+def is_local_http_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+
+
 def local_demo_enabled() -> bool:
-    # A misconfigured DEV_MODE on a public host must never become an auth bypass.
-    return DEV_MODE and PUBLIC_URL.startswith(("http://localhost", "http://127.0.0.1"))
+    # Parse the hostname exactly: "localhost.attacker.example" is not localhost.
+    return DEV_MODE and is_local_http_url(PUBLIC_URL)
 
 
 async def current_user(x_telegram_init_data: str | None, x_demo_user: str | None = None) -> dict[str, Any]:
@@ -1660,7 +1665,7 @@ async def run_all():
             f"TELEGRAM_BOT_USERNAME указывает @{BOT_USERNAME}, "
             f"но BOT_TOKEN принадлежит @{actual_username}"
         )
-    if not PUBLIC_URL.startswith("https://") and not PUBLIC_URL.startswith(("http://localhost", "http://127.0.0.1")):
+    if urlparse(PUBLIC_URL).scheme != "https" and not is_local_http_url(PUBLIC_URL):
         raise RuntimeError("PUBLIC_URL должен быть публичным HTTPS-адресом Telegram Mini App")
     config = uvicorn.Config(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")), log_level="info", proxy_headers=True)
     server = uvicorn.Server(config)
