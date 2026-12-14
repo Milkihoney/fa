@@ -36,42 +36,31 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["status"], "started")
         self.assertEqual(status["match_id"], joined["match_id"])
 
-    async def test_global_words_is_shared_and_rejects_repeats_and_self_turns(self):
-        first = await main.api_global_words_join(None, "701")
-        second = await main.api_global_words_join(None, "702")
-        self.assertEqual(first["match_id"], second["match_id"])
-        match_id = first["match_id"]
+    async def test_public_word_game_state_rejects_verbs_repeats_and_consecutive_turns(self):
+        state = {"word": "заказ", "used": ["заказ"], "scores": {}, "history": [], "round": 1, "last_user": None}
+        self.assertIsNotNone(main.apply_chat_word_state(state, 701, "читать", "А"))
+        self.assertIsNone(main.apply_chat_word_state(state, 701, "забор", "А"))
+        self.assertIsNotNone(main.apply_chat_word_state(state, 701, "работа", "А"))
+        self.assertIsNotNone(main.apply_chat_word_state(state, 702, "забор", "Б"))
 
-        with closing(main.db()) as con:
-            row = con.execute("SELECT state FROM matches WHERE id=?", (match_id,)).fetchone()
-            state = json.loads(row["state"])
-        self.assertTrue(state["global_mode"])
-        self.assertEqual(set(state["players"]), {701, 702})
+    async def test_public_capitals_awards_first_correct_answer_and_changes_question(self):
+        country = next(iter(main.CAPITALS))
+        state = {"country": country, "used": [country], "scores": {}, "history": [], "round": 1}
+        accepted, reply = main.apply_chat_capitals_state(state, 701, main.CAPITALS[country][0], "Игрок")
+        self.assertTrue(accepted)
+        self.assertEqual(state["scores"]["701"], 1)
+        self.assertEqual(state["round"], 2)
+        self.assertNotEqual(state["country"], country)
+        self.assertIn("Следующая страна", reply)
+        accepted, _ = main.apply_chat_capitals_state(state, 702, "неправильный ответ", "Другой")
+        self.assertFalse(accepted)
+        self.assertEqual(state["scores"].get("702", 0), 0)
 
-        # Force a known chain start; duplicate words are rejected by the shared server state.
-        with closing(main.db()) as con:
-            row = con.execute("SELECT state FROM matches WHERE id=?", (match_id,)).fetchone()
-            state = json.loads(row["state"])
-            state["word"] = "заказ"
-            state["used"] = ["заказ"]
-            con.execute("UPDATE matches SET state=? WHERE id=?",
-                        (json.dumps(state, ensure_ascii=False), match_id))
-            con.commit()
-
-        with self.assertRaises(main.HTTPException) as duplicate:
-            await main.api_match_action(match_id, main.ActionRequest(action="word", value="заказ"), None, "702")
-        self.assertEqual(duplicate.exception.status_code, 409)
-
-        await main.api_match_action(match_id, main.ActionRequest(action="word", value="забор"), None, "701")
-        with self.assertRaises(main.HTTPException) as same_player:
-            await main.api_match_action(match_id, main.ActionRequest(action="word", value="работа"), None, "701")
-        self.assertEqual(same_player.exception.status_code, 409)
-
-
-    async def test_common_verbs_are_valid_words(self):
-        self.assertTrue(main.valid_word("читать"))
-        self.assertTrue(main.valid_word("бежать"))
-
+    async def test_verbs_are_not_valid_but_nouns_are(self):
+        for verb in ("читать", "бежать", "читаю", "говорит", "прыгали", "смеяться"):
+            self.assertFalse(main.valid_word(verb), verb)
+        for noun in ("книга", "машина", "собака", "работа", "замок"):
+            self.assertTrue(main.valid_word(noun), noun)
 
 if __name__ == "__main__":
     unittest.main()
