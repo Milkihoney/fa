@@ -137,6 +137,11 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
                 await main.current_user(None, "900000001")
             self.assertEqual(error.exception.status_code, 401)
 
+            main.PUBLIC_URL = "http://localhost.attacker.example"
+            self.assertFalse(main.local_demo_enabled())
+            with self.assertRaises(main.HTTPException):
+                await main.current_user(None, "900000001")
+
             main.PUBLIC_URL = "http://localhost:8000"
             user = await main.current_user(None, "900000001")
             self.assertEqual(user["id"], 900000001)
