@@ -148,6 +148,17 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
         finally:
             main.DEV_MODE, main.PUBLIC_URL = old_mode, old_url
 
+    def test_api_routes_use_explicit_telegram_auth_header(self):
+        schema = main.app.openapi()
+        protected = [path for path in schema["paths"] if path.startswith("/api/")]
+        self.assertTrue(protected)
+        for path in protected:
+            for operation in schema["paths"][path].values():
+                if not isinstance(operation, dict) or "parameters" not in operation:
+                    continue
+                headers = {item["name"].lower() for item in operation["parameters"] if item.get("in") == "header"}
+                self.assertIn("x-telegram-init-data", headers, path)
+
     def test_embedded_mini_app_javascript_compiles(self):
         import re
         import shutil
