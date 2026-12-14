@@ -775,7 +775,7 @@ async def start_cmd(message: Message):
 
 @dp.message(Command("games"))
 async def games_cmd(message: Message):
-    await message.answer("🎮 <b>GAMEHUB</b>\n/words — локальная игра в слова\n/mafia — создать комнату Мафии\n/joinmafia — войти в комнату\n/players — список игроков и ID\n/startmafia — начать Мафию (от 5 игроков)\n/stopgame — остановить игру\n\nГлобальные игры — в Mini App.", parse_mode="HTML", reply_markup=webapp_keyboard())
+    await message.answer("🎮 <b>GAMEHUB</b>\n/words — локальная игра в слова\n/capitals — игра в столицы прямо в чате\n/mafia — создать комнату Мафии\n/joinmafia — войти в комнату\n/players — список игроков и ID\n/startmafia — начать Мафию (от 5 игроков)\n/stopgame — остановить игру\n\nГлобальные игры — в Mini App.", parse_mode="HTML", reply_markup=webapp_keyboard())
 
 
 @dp.message(Command("words"))
@@ -790,6 +790,20 @@ async def words_cmd(message: Message):
                     (message.chat.id, "words", json.dumps(state, ensure_ascii=False), time.time()))
         con.commit()
     await message.answer(f"🔤 <b>Игра в слова началась!</b>\nПервое слово: <b>{state['word']}</b>\nСледующее слово должно начинаться на <b>{next_letter(state['word'])}</b>.\n\nПишите слова прямо в чат. Повторяться нельзя. /stopgame — остановить.", parse_mode="HTML")
+
+
+@dp.message(Command("capitals"))
+async def capitals_cmd(message: Message):
+    if not message.chat or message.chat.type == "private":
+        await message.answer("Игра в столицы запускается в групповом чате.")
+        return
+    country = random.choice(list(CAPITALS))
+    state = {"country": country, "used": [country], "scores": {}, "round": 1, "last_user": None}
+    with closing(db()) as con:
+        con.execute("INSERT INTO chat_games(chat_id,game,state,updated_at) VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET game=excluded.game,state=excluded.state,updated_at=excluded.updated_at",
+                    (message.chat.id, "capitals", json.dumps(state, ensure_ascii=False), time.time()))
+        con.commit()
+    await message.answer(f"🌍 <b>Игра в столицы началась!</b>\nНазовите столицу страны: <b>{html.escape(country)}</b>.\nПишите ответ прямо в чат. За правильный ответ — 1 очко. Один игрок не может отвечать два раза подряд. /stopgame — остановить.", parse_mode="HTML")
 
 
 @dp.message(Command("mafia"))
@@ -1024,34 +1038,53 @@ async def local_words_messages(message: Message):
     if not message.text or not message.from_user:
         return
     with closing(db()) as con:
-        row = con.execute("SELECT state FROM chat_games WHERE chat_id=? AND game='words'", (message.chat.id,)).fetchone()
-        if not row:
+        row = con.execute("SELECT game,state FROM chat_games WHERE chat_id=?", (message.chat.id,)).fetchone()
+        if not row or row["game"] not in ("words", "capitals"):
             return
+        game = row["game"]
         state = json.loads(row["state"])
-        word = normalize_word(message.text.strip())
-        if not word:
-            return
-        expected = next_letter(state["word"]).lower()
-        if not valid_word(word):
-            await message.reply("Такого слова не нашёл. Попробуйте другое — подходят существительные, глаголы и другие формы.")
-            return
-        if word in state["used"]:
-            await message.reply("Это слово уже было. Повторы запрещены.")
-            return
-        if not word.startswith(expected):
-            await message.reply(f"Нужно слово на букву {expected.upper()}.")
-            return
         if state.get("last_user") == message.from_user.id:
             await message.reply("Дайте следующему игроку сделать ход 🙂")
             return
-        state["last_user"] = message.from_user.id
-        state["word"] = word
-        state["used"].append(word)
-        state["scores"][str(message.from_user.id)] = state["scores"].get(str(message.from_user.id), 0) + len(word)
-        state["round"] += 1
+        if game == "words":
+            word = normalize_word(message.text.strip())
+            if not word:
+                return
+            expected = next_letter(state["word"]).lower()
+            if not valid_word(word):
+                await message.reply("Такого слова не нашёл. Подходят существительные, глаголы и другие формы.")
+                return
+            if word in state["used"]:
+                await message.reply("Это слово уже было. Повторы запрещены.")
+                return
+            if not word.startswith(expected):
+                await message.reply(f"Нужно слово на букву {expected.upper()}.")
+                return
+            state["last_user"] = message.from_user.id
+            state["word"] = word
+            state["used"].append(word)
+            state["scores"][str(message.from_user.id)] = state["scores"].get(str(message.from_user.id), 0) + len(word)
+            state["round"] += 1
+            reply = f"✅ {html.escape(message.from_user.first_name)}: <b>{html.escape(word.upper())}</b>\nСледующая буква: <b>{next_letter(word)}</b> · Ходов: {state['round']-1}"
+        else:
+            answer = normalize_capital(message.text.strip())
+            accepted = [normalize_capital(x) for x in CAPITALS[state["country"]]]
+            if answer not in accepted:
+                return
+            state["last_user"] = message.from_user.id
+            state["scores"][str(message.from_user.id)] = state["scores"].get(str(message.from_user.id), 0) + 1
+            country = state["country"]
+            state["used"].append(country)
+            remaining = [c for c in CAPITALS if c not in state["used"]]
+            state["round"] += 1
+            if remaining:
+                state["country"] = random.choice(remaining)
+                reply = f"🌍 Верно, {html.escape(message.from_user.first_name)}! <b>{html.escape(country)}</b> — {html.escape(message.text.strip())}.\nСледующая страна: <b>{html.escape(state['country'])}</b>."
+            else:
+                reply = "🏁 Все страны пройдены! Игра окончена."
         con.execute("UPDATE chat_games SET state=?,updated_at=? WHERE chat_id=?", (json.dumps(state, ensure_ascii=False), time.time(), message.chat.id))
         con.commit()
-    await message.reply(f"✅ {html.escape(message.from_user.first_name)}: <b>{html.escape(word.upper())}</b>\nСледующая буква: <b>{next_letter(word)}</b> · Ходов: {state['round']-1}", parse_mode="HTML")
+    await message.reply(reply, parse_mode="HTML")
 
 # ----------------------------- Mini App UI ---------------------------------
 HTML = r'''<!doctype html>
