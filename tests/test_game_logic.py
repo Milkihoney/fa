@@ -3,6 +3,7 @@ import os
 import tempfile
 import time
 import unittest
+from contextlib import closing
 
 os.environ["DEV_MODE"] = "true"
 os.environ.setdefault("BOT_TOKEN", "test-token")
@@ -39,7 +40,7 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
         started = await main.api_solo_start(main.QueueRequest(game="words", difficulty="medium"), None, "601")
         match_id = started["match_id"]
 
-        with main.db() as con:
+        with closing(main.db()) as con:
             row = con.execute("SELECT state FROM matches WHERE id=?", (match_id,)).fetchone()
             state = json.loads(row["state"])
             # "заказ" ends in З, so it is a valid continuation of itself.
