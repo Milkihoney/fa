@@ -354,11 +354,19 @@ def finish_match(con: sqlite3.Connection, row: sqlite3.Row, state: dict[str, Any
     state["finished"] = True
     state["winner"] = winner
     state["deadline"] = None
+    winning_team = None
+    if row["game"] == "mafia" and winner is not None:
+        winning_team = "mafia" if state.get("roles", {}).get(str(winner)) == "мафия" else "town"
+    state["winning_team"] = winning_team
     con.execute("UPDATE matches SET status='finished',state=?,updated_at=? WHERE id=?",
                 (json.dumps(state, ensure_ascii=False), time.time(), row["id"]))
     rating_col = "words_rating" if row["game"] == "words" else "mafia_rating"
     for uid in state.get("players", []):
-        won = int(uid) == winner
+        if row["game"] == "mafia" and winning_team:
+            is_mafia = state.get("roles", {}).get(str(uid)) == "мафия"
+            won = is_mafia if winning_team == "mafia" else not is_mafia
+        else:
+            won = int(uid) == winner
         con.execute(f"UPDATE users SET xp=xp+?, wins=wins+?, losses=losses+?, {rating_col}={rating_col}+? WHERE id=?",
                     (30 if won else 10, 1 if won else 0, 0 if won else 1, 18 if won else -8, int(uid)))
 
@@ -569,7 +577,7 @@ async def queue_leave(x_telegram_init_data: str | None = Header(default=None), x
 async def api_match(match_id: str, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
     user = await current_user(x_telegram_init_data, x_demo_user)
     with closing(db()) as con:
-        con.execute("BEGIN IMMEDIATE")
+        con.execute("BEGIN")
         row = con.execute("SELECT m.* FROM matches m JOIN match_players p ON p.match_id=m.id WHERE m.id=? AND p.user_id=?",
                           (match_id, user["id"])).fetchone()
         if not row:
@@ -604,6 +612,20 @@ async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_ini
         if row["status"] != "active":
             raise HTTPException(400, "Матч уже завершён")
         state = json.loads(row["state"])
+        # Enforce deadlines at the mutation boundary, not only when clients poll state.
+        if state.get("deadline") and time.time() > state["deadline"]:
+            if row["game"] == "words":
+                loser = state["players"][state["turn"]]
+                winner = next((x for x in state["players"] if x != loser), None)
+                finish_match(con, row, state, winner)
+            else:
+                resolve_mafia(con, row, state)
+                if not state.get("finished"):
+                    con.execute("UPDATE matches SET state=?,updated_at=? WHERE id=?",
+                                (json.dumps(state, ensure_ascii=False), time.time(), match_id))
+            con.commit()
+            await broadcast_match(match_id)
+            raise HTTPException(409, "Время хода истекло. Состояние матча обновлено.")
         if row["game"] == "words":
             if payload.action != "word":
                 raise HTTPException(400, "Неизвестное действие")
@@ -979,7 +1001,7 @@ async function openMatch(){show('match');document.getElementById('matchContent')
 async function refreshMatch(){try{let d=await api('/api/match/'+matchId);if(!d.updated_at||d.updated_at!==lastMatchUpdate){lastMatchUpdate=d.updated_at||lastMatchUpdate;renderMatch(d)}if(d.status==='finished'&&poll){clearInterval(poll);poll=null}}catch(e){if(!matchSocket||matchSocket.readyState!==WebSocket.OPEN)document.getElementById('matchContent').innerHTML='<div class="card">'+esc(e.message)+'</div>'}}
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function renderMatch(d){gameNow=d.game;document.getElementById('matchType').textContent=d.game==='words'?'🔤 Слова':'🕵️ Мафия';let s=d.state,el=document.getElementById('matchContent');const active=document.activeElement;const typing=active&&active.id==='wordInput';const savedWord=typing?active.value:null;const savedStart=typing?active.selectionStart:null;const savedEnd=typing?active.selectionEnd:null;let mine=false;if(d.game==='words'){let turn=s.players[s.turn];mine=turn===s.me;el.innerHTML=`<div class="card"><div class="muted small">РАУНД ${s.round} / 12</div><div class="word">${esc(s.word.toUpperCase())}</div><div class="muted">Следующая буква: <b>${esc(nextLetterJS(s.word))}</b></div><div class="notice">${mine?'Ваш ход!':'Ходит '+esc(s.player_names[String(turn)]||'соперник')}</div>${mine&&!s.finished?`<div class="inputrow"><input id="wordInput" placeholder="Введите слово" maxlength="30"><button onclick="sendWord()">Ответить</button></div>`:''}</div><div class="card"><b>История</b><div class="log">${(s.history||[]).slice(-8).map(x=>esc(x.name)+': <b>'+esc(x.word.toUpperCase())+'</b>').join('<br>')||'Пока нет ходов'}</div></div><div class="card"><b>Счёт</b>${s.players.map(id=>`<div class="player"><span>${esc(s.player_names[String(id)]||id)} ${id===s.me?'(вы)':''}</span><b>${s.scores[String(id)]||0}</b></div>`).join('')}</div>${s.finished?`<div class="card center"><h2>${s.winner===s.me?'🏆 Вы победили!':'Матч завершён'}</h2><button onclick="goHome()">В лобби</button></div>`:''}`}
-else{let players=s.players_view||[],myAlive=players.find(x=>x.id===s.me)?.alive,role=s.my_role;let action='';if(!s.finished&&myAlive){if(s.phase==='day'){action=`<div class="title">Дневное голосование</div><div class="grid">${players.filter(x=>x.alive&&x.id!==s.me).map(x=>`<button class="secondary" onclick="mafiaAction('vote',${x.id})">Голос: ${esc(x.name)}</button>`).join('')}</div>`}else if(role==='мафия'||role==='доктор'||role==='детектив'){let a=role==='мафия'?'kill':role==='доктор'?'heal':'investigate';action=`<div class="title">Ночное действие: ${esc(role)}</div><div class="grid">${players.filter(x=>x.alive&&(x.id!==s.me||role==='доктор')).map(x=>`<button class="secondary" onclick="mafiaAction('${a}',${x.id})">${role==='мафия'?'Устранить':role==='доктор'?'Защитить':'Проверить'}: ${esc(x.name)}</button>`).join('')}</div>`}}el.innerHTML=`<div class="card"><div class="muted small">ДЕНЬ ${s.round}</div><div class="word">${s.finished?'Игра окончена':s.phase==='night'?'🌙 Ночь':'☀️ День'}</div><div>Ваша роль: <b>${esc(role||'—')}</b></div><div class="notice">${myAlive?'Вы в игре':'Вы выбыли'}</div>${s.private_result?`<div class="card">🔎 ${esc(s.private_result)}</div>`:''}${action}</div><div class="card"><b>Игроки</b>${players.map(p=>`<div class="player"><span>${esc(p.name)} ${p.id===s.me?'(вы)':''}</span><span class="pill">${p.alive?'В игре':(p.role||'Выбыл')}</span></div>`).join('')}</div><div class="card"><b>События</b><div class="log">${(s.log||[]).slice(-10).map(esc).join('<br>')}</div></div>${s.finished?`<div class="card center"><h2>${s.winner===s.me?'🏆 Победа!':'Матч завершён'}</h2><button onclick="goHome()">В лобби</button></div>`:''}`}
+else{let players=s.players_view||[],myAlive=players.find(x=>x.id===s.me)?.alive,role=s.my_role;let action='';if(!s.finished&&myAlive){if(s.phase==='day'){action=`<div class="title">Дневное голосование</div><div class="grid">${players.filter(x=>x.alive&&x.id!==s.me).map(x=>`<button class="secondary" onclick="mafiaAction('vote',${x.id})">Голос: ${esc(x.name)}</button>`).join('')}</div>`}else if(role==='мафия'||role==='доктор'||role==='детектив'){let a=role==='мафия'?'kill':role==='доктор'?'heal':'investigate';action=`<div class="title">Ночное действие: ${esc(role)}</div><div class="grid">${players.filter(x=>x.alive&&(x.id!==s.me||role==='доктор')).map(x=>`<button class="secondary" onclick="mafiaAction('${a}',${x.id})">${role==='мафия'?'Устранить':role==='доктор'?'Защитить':'Проверить'}: ${esc(x.name)}</button>`).join('')}</div>`}}el.innerHTML=`<div class="card"><div class="muted small">ДЕНЬ ${s.round}</div><div class="word">${s.finished?'Игра окончена':s.phase==='night'?'🌙 Ночь':'☀️ День'}</div><div>Ваша роль: <b>${esc(role||'—')}</b></div><div class="notice">${myAlive?'Вы в игре':'Вы выбыли'}</div>${s.private_result?`<div class="card">🔎 ${esc(s.private_result)}</div>`:''}${action}</div><div class="card"><b>Игроки</b>${players.map(p=>`<div class="player"><span>${esc(p.name)} ${p.id===s.me?'(вы)':''}</span><span class="pill">${p.alive?'В игре':(p.role||'Выбыл')}</span></div>`).join('')}</div><div class="card"><b>События</b><div class="log">${(s.log||[]).slice(-10).map(esc).join('<br>')}</div></div>${s.finished?`<div class="card center"><h2>${s.winning_team&&((s.winning_team==='mafia'&&s.my_role==='мафия')||(s.winning_team==='town'&&s.my_role!=='мафия'))?'🏆 Ваша команда победила!':'Матч завершён'}</h2><button onclick="goHome()">В лобби</button></div>`:''}`}
 if(typing&&mine&&!s.finished){const restored=document.getElementById('wordInput');if(restored){restored.value=savedWord;restored.focus();try{restored.setSelectionRange(savedStart,savedEnd)}catch(e){}}}}
 function nextLetterJS(w){let a=String(w).toUpperCase().replace(/[^А-ЯЁ]/g,'').replace(/Ё/g,'Е');for(let i=a.length-1;i>=0;i--)if(!'ЬЪЫ'.includes(a[i]))return a[i];return 'А'}
 async function sendWord(){let v=document.getElementById('wordInput')?.value.trim();if(!v)return;try{await api('/api/match/'+matchId+'/action','POST',{action:'word',value:v});await refreshMatch()}catch(e){alert(e.message)}}
