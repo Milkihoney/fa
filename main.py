@@ -128,17 +128,27 @@ def verify_init_data(init_data: str) -> dict[str, Any]:
     if not BOT_TOKEN or not init_data:
         raise HTTPException(401, "Откройте приложение через Telegram")
     try:
-        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        parsed = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True)
+        # Reject duplicate keys: converting directly to dict would silently accept ambiguity.
+        if len({key for key, _ in parsed}) != len(parsed):
+            raise ValueError("duplicate init data key")
+        pairs = dict(parsed)
         received_hash = pairs.pop("hash")
+        # Telegram may include an Ed25519 signature alongside hash; it is not part
+        # of the HMAC data-check string.
+        pairs.pop("signature", None)
         auth_date = int(pairs.get("auth_date", "0"))
-        if abs(time.time() - auth_date) > 86400:
-            raise ValueError("expired")
-        data_check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        now = time.time()
+        if auth_date <= 0 or auth_date > now + 60 or now - auth_date > 86400:
+            raise ValueError("expired or future auth_date")
+        data_check = "\\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
         secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
         calculated = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(calculated, received_hash):
             raise ValueError("bad hash")
         user = json.loads(pairs["user"])
+        if not isinstance(user, dict) or not isinstance(user.get("id"), int) or user["id"] <= 0:
+            raise ValueError("invalid user")
         return user
     except Exception:
         raise HTTPException(401, "Не удалось проверить авторизацию Telegram")
@@ -232,6 +242,8 @@ def new_mafia_state(players: list[int]) -> dict[str, Any]:
 
 
 def maybe_make_matches(con: sqlite3.Connection, game: str) -> None:
+    # Drop abandoned queue entries so offline clients cannot block matchmaking forever.
+    con.execute("DELETE FROM queues WHERE joined_at < ?", (time.time() - 900,))
     rows = con.execute("SELECT user_id,joined_at FROM queues WHERE game=? ORDER BY joined_at", (game,)).fetchall()
     if game == "words":
         size = 2
@@ -410,6 +422,7 @@ async def queue_join(payload: QueueRequest, x_telegram_init_data: str | None = H
     if game not in ("words", "mafia"):
         raise HTTPException(400, "Неизвестная игра")
     with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
         existing = active_match_for(con, user["id"])
         if existing:
             return {"status": "matched", "match_id": existing["id"], "game": existing["game"]}
@@ -428,6 +441,7 @@ async def queue_join(payload: QueueRequest, x_telegram_init_data: str | None = H
 async def queue_random(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
     user = await current_user(x_telegram_init_data, x_demo_user)
     with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
         existing = active_match_for(con, user["id"])
         if existing:
             return {"status": "matched", "match_id": existing["id"], "game": existing["game"]}
@@ -452,6 +466,7 @@ async def queue_random(x_telegram_init_data: str | None = Header(default=None), 
 async def queue_status(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
     user = await current_user(x_telegram_init_data, x_demo_user)
     with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
         match = active_match_for(con, user["id"])
         if match:
             return {"status": "matched", "match_id": match["id"], "game": match["game"]}
@@ -471,6 +486,7 @@ async def queue_status(x_telegram_init_data: str | None = Header(default=None), 
 async def queue_leave(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
     user = await current_user(x_telegram_init_data, x_demo_user)
     with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
         con.execute("DELETE FROM queues WHERE user_id=?", (user["id"],))
         con.commit()
     return {"status": "left"}
@@ -480,6 +496,7 @@ async def queue_leave(x_telegram_init_data: str | None = Header(default=None), x
 async def api_match(match_id: str, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
     user = await current_user(x_telegram_init_data, x_demo_user)
     with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
         row = con.execute("SELECT m.* FROM matches m JOIN match_players p ON p.match_id=m.id WHERE m.id=? AND p.user_id=?",
                           (match_id, user["id"])).fetchone()
         if not row:
@@ -506,6 +523,7 @@ async def api_match(match_id: str, x_telegram_init_data: str | None = Header(def
 async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
     user = await current_user(x_telegram_init_data, x_demo_user)
     with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
         row = con.execute("SELECT m.* FROM matches m JOIN match_players p ON p.match_id=m.id WHERE m.id=? AND p.user_id=?",
                           (match_id, user["id"])).fetchone()
         if not row:
