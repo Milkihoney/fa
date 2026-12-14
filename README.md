@@ -26,6 +26,25 @@ Single-file MVP: Telegram bot + FastAPI + embedded Mini App + SQLite.
 
 For browser-only local UI testing (no Telegram authentication): `DEV_MODE=true` and run `uvicorn main:app --port 8000`. Demo mode is for local testing only; disable it in production.
 
+## Production configuration and diagnostics
+
+For Bothost or another host, configure these environment variables:
+
+- `BOT_TOKEN` — the exact BotFather token for the bot that opens this Mini App. Do not add quotes or paste a token from another bot.
+- `PUBLIC_URL` — the deployed public HTTPS address of this application.
+- `TELEGRAM_BOT_USERNAME` — optional username without `@`; if configured, keep it consistent with the token's bot.
+- `DATABASE_PATH` — a path on persistent storage so profiles and matches survive rebuilds.
+- `DEV_MODE=false` (or leave it unset) in production.
+
+At startup, the application calls Telegram `getMe` and logs the public bot username and ID. Check that the logged username is the same bot whose Mini App users opened. The token itself is never logged. The `/health` endpoint also checks that SQLite can be opened and queried; a healthy response includes `"database": "ok"`.
+
+Telegram authorization failures now include a safe diagnostic code:
+- `bad_hash` — the initData signature does not match the configured bot token. First check that `BOT_TOKEN` belongs to the bot shown in the startup log and that the Mini App is opened from that bot.
+- `expired_or_future_auth_date` — the launch data is stale or the server clock is wrong; fully close and reopen the Mini App.
+- `duplicate_fields`, `missing_or_invalid_hash`, or `invalid_user_payload` — the launch data arrived malformed.
+
+Never paste `BOT_TOKEN`, the full `initData`, or request headers into chat or public logs. The diagnostic code and the startup line containing only the bot username/ID are sufficient.
+
 ## Telegram setup
 1. Create a bot with @BotFather and copy the token.
 2. Send `/setmenubutton` to @BotFather, select your bot, set button text (e.g. `Играть`) and URL to your deployed HTTPS URL.
