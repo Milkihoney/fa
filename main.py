@@ -162,6 +162,10 @@ def init_db() -> None:
             chat_id INTEGER PRIMARY KEY, game TEXT NOT NULL, state TEXT NOT NULL,
             updated_at REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS global_games (
+            game TEXT PRIMARY KEY, match_id TEXT NOT NULL,
+            FOREIGN KEY(match_id) REFERENCES matches(id)
+        );
         CREATE TABLE IF NOT EXISTS game_rooms (
             code TEXT PRIMARY KEY, game TEXT NOT NULL, host_id INTEGER NOT NULL,
             guest_id INTEGER, status TEXT NOT NULL DEFAULT 'waiting',
@@ -398,6 +402,40 @@ def new_words_state(player_ids: list[int]) -> dict[str, Any]:
             "winner": None, "last_message": "Начальное слово"}
 
 # --------------------------- Matchmaking -----------------------------------
+def ensure_global_words_match(con: sqlite3.Connection) -> str:
+    row = con.execute("SELECT match_id FROM global_games WHERE game='words'").fetchone()
+    if row:
+        match = con.execute("SELECT id,status FROM matches WHERE id=?", (row["match_id"],)).fetchone()
+        if match and match["status"] == "active":
+            return str(row["match_id"])
+        con.execute("DELETE FROM global_games WHERE game='words'")
+    mid = uuid.uuid4().hex[:12]
+    first = random.choice(SEED_WORDS)
+    state = {"global_mode": True, "players": [], "round": 1, "turn": 0, "word": first,
+             "used": [normalize_word(first)], "scores": {}, "history": [], "deadline": None,
+             "finished": False, "winner": None, "last_user": None}
+    now = time.time()
+    con.execute("INSERT INTO matches(id,game,status,state,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                (mid, "words", "active", json.dumps(state, ensure_ascii=False), now, now))
+    con.execute("INSERT INTO global_games(game,match_id) VALUES('words',?)", (mid,))
+    return mid
+
+
+def add_global_player(con: sqlite3.Connection, match_id: str, user_id: int) -> dict[str, Any]:
+    row = con.execute("SELECT state FROM matches WHERE id=? AND status='active'", (match_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Общая игра сейчас недоступна")
+    state = json.loads(row["state"])
+    if user_id not in state["players"]:
+        state["players"].append(user_id)
+        state["scores"][str(user_id)] = 0
+        con.execute("INSERT OR IGNORE INTO match_players(match_id,user_id,seat) VALUES(?,?,?)",
+                    (match_id, user_id, len(state["players"]) - 1))
+        con.execute("UPDATE matches SET state=?,updated_at=? WHERE id=?",
+                    (json.dumps(state, ensure_ascii=False), time.time(), match_id))
+    return state
+
+
 def create_match(con: sqlite3.Connection, game: str, players: list[int]) -> str:
     mid = uuid.uuid4().hex[:12]
     if game == "words":
@@ -672,6 +710,18 @@ async def api_me(x_telegram_init_data: str | None = Header(default=None), x_demo
     user = await current_user(x_telegram_init_data, x_demo_user)
     profile = get_user(user["id"])
     return {"user": user, "profile": profile}
+
+
+@app.post("/api/global/words/join")
+async def api_global_words_join(x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
+    user = await current_user(x_telegram_init_data, x_demo_user)
+    with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        mid = ensure_global_words_match(con)
+        add_global_player(con, mid, user["id"])
+        con.commit()
+    await broadcast_match(mid)
+    return {"status": "matched", "match_id": mid, "game": "words", "global": True}
 
 
 @app.get("/api/lobby")
