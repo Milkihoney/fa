@@ -45,7 +45,7 @@ except Exception:
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("gamehub")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8000").strip().rstrip("/")
 if PUBLIC_URL and not PUBLIC_URL.startswith(("http://", "https://")):
     PUBLIC_URL = "https://" + PUBLIC_URL
@@ -218,37 +218,62 @@ def update_user_result(user_id: int, won: bool, game: str) -> None:
 
 # -------------------------- Telegram auth ----------------------------------
 def verify_init_data(init_data: str) -> dict[str, Any]:
-    if DEV_MODE and not init_data:
-        return {"id": 900000001, "first_name": "Demo", "username": "demo"}
-    if not BOT_TOKEN or not init_data:
-        raise HTTPException(401, "Откройте приложение через Telegram")
+    """Validate Telegram Mini App initData using Telegram's bot-token HMAC scheme."""
+    token = BOT_TOKEN.strip()
+    raw = (init_data or "").strip()
+    if not token:
+        raise HTTPException(503, "Авторизация временно недоступна: сервер не настроен")
+    if not raw:
+        raise HTTPException(401, "Telegram не передал данные авторизации")
+    if len(raw) > 8192:
+        raise HTTPException(401, "Данные авторизации Telegram слишком большие")
+
+    reason = "malformed_init_data"
     try:
-        parsed = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True)
-        # Reject duplicate keys: converting directly to dict would silently accept ambiguity.
-        if len({key for key, _ in parsed}) != len(parsed):
-            raise ValueError("duplicate init data key")
+        parsed = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=64)
+        keys = [key for key, _ in parsed]
+        if len(set(keys)) != len(keys):
+            reason = "duplicate_fields"
+            raise ValueError(reason)
         pairs = dict(parsed)
-        received_hash = pairs.pop("hash")
-        # Telegram may include an Ed25519 signature alongside hash; it is not part
-        # of the HMAC data-check string.
+
+        received_hash = pairs.pop("hash", "")
+        # Telegram's optional Ed25519 signature is not part of the bot-token HMAC check string.
         pairs.pop("signature", None)
-        auth_date = int(pairs.get("auth_date", "0"))
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", received_hash):
+            reason = "missing_or_invalid_hash"
+            raise ValueError(reason)
+
+        try:
+            auth_date = int(pairs.get("auth_date", "0"))
+        except (TypeError, ValueError):
+            reason = "invalid_auth_date"
+            raise ValueError(reason)
         now = time.time()
         if auth_date <= 0 or auth_date > now + 60 or now - auth_date > 86400:
-            raise ValueError("expired or future auth_date")
-        data_check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
-        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
-        calculated = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(calculated, received_hash):
-            raise ValueError("bad hash")
-        user = json.loads(pairs["user"])
-        if not isinstance(user, dict) or not isinstance(user.get("id"), int) or user["id"] <= 0:
-            raise ValueError("invalid user")
+            reason = "expired_or_future_auth_date"
+            raise ValueError(reason)
+
+        data_check = "\n".join(f"{key}={value}" for key, value in sorted(pairs.items()))
+        secret_key = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
+        calculated_hash = hmac.new(secret_key, data_check.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calculated_hash, received_hash.lower()):
+            reason = "bad_hash"
+            raise ValueError(reason)
+
+        try:
+            user = json.loads(pairs["user"])
+        except (KeyError, json.JSONDecodeError, TypeError):
+            reason = "invalid_user_payload"
+            raise ValueError(reason)
+        if not isinstance(user, dict) or type(user.get("id")) is not int or user["id"] <= 0:
+            reason = "invalid_user"
+            raise ValueError(reason)
         return user
-    except Exception as exc:
-        # Never log initData, its hash, or the bot token; log only the validation failure.
-        log.warning("Telegram initData validation failed: %s: %s", type(exc).__name__, str(exc)[:160])
-        raise HTTPException(401, "Не удалось проверить авторизацию Telegram")
+    except Exception:
+        # Never log initData, its hash, user payload, or the bot token.
+        log.warning("Telegram initData validation failed: %s", reason)
+        raise HTTPException(401, f"Не удалось проверить авторизацию Telegram ({reason})")
 
 
 async def current_user(x_telegram_init_data: str | None, x_demo_user: str | None = None) -> dict[str, Any]:
@@ -1562,6 +1587,10 @@ async def run_all():
         raise RuntimeError("Не задан BOT_TOKEN в переменных окружения")
     init_db()
     bot = Bot(BOT_TOKEN)
+    # Verify the configured token once and log the public bot identity. This makes
+    # a wrong Bothost BOT_TOKEN visible immediately without ever logging the token.
+    bot_identity = await bot.get_me()
+    log.info("Telegram bot token verified: @%s (id=%s)", bot_identity.username or "unknown", bot_identity.id)
     config = uvicorn.Config(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")), log_level="info", proxy_headers=True)
     server = uvicorn.Server(config)
     await asyncio.gather(server.serve(), dp.start_polling(bot))
