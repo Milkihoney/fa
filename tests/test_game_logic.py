@@ -20,6 +20,73 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.temp_dir.cleanup()
 
+
+    def _signed_init_data(self, token="unit-test-token", user=None, auth_date=None):
+        from urllib.parse import urlencode
+        import hashlib
+        import hmac
+        params = {
+            "auth_date": str(int(auth_date if auth_date is not None else time.time())),
+            "query_id": "AAExample",
+            "user": json.dumps(user or {"id": 812345, "first_name": "Тест"}, ensure_ascii=False, separators=(",", ":")),
+        }
+        check = "\\n".join(f"{key}={value}" for key, value in sorted(params.items()))
+        secret = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
+        params["hash"] = hmac.new(secret, check.encode("utf-8"), hashlib.sha256).hexdigest()
+        return urlencode(params)
+
+    def test_telegram_init_data_accepts_valid_signature(self):
+        old_token = main.BOT_TOKEN
+        try:
+            main.BOT_TOKEN = "unit-test-token"
+            result = main.verify_init_data(self._signed_init_data())
+            self.assertEqual(result["id"], 812345)
+        finally:
+            main.BOT_TOKEN = old_token
+
+    def test_telegram_init_data_rejects_tampering_and_wrong_token(self):
+        old_token = main.BOT_TOKEN
+        try:
+            main.BOT_TOKEN = "unit-test-token"
+            signed = self._signed_init_data()
+            with self.assertRaises(main.HTTPException) as error:
+                main.verify_init_data(signed.replace("AAExample", "Changed"))
+            self.assertEqual(error.exception.status_code, 401)
+            self.assertIn("bad_hash", error.exception.detail)
+
+            main.BOT_TOKEN = "different-token"
+            with self.assertRaises(main.HTTPException) as error:
+                main.verify_init_data(signed)
+            self.assertIn("bad_hash", error.exception.detail)
+        finally:
+            main.BOT_TOKEN = old_token
+
+    def test_telegram_init_data_rejects_expired_and_duplicate_fields(self):
+        old_token = main.BOT_TOKEN
+        try:
+            main.BOT_TOKEN = "unit-test-token"
+            expired = self._signed_init_data(auth_date=time.time() - 86401)
+            with self.assertRaises(main.HTTPException) as error:
+                main.verify_init_data(expired)
+            self.assertIn("expired_or_future_auth_date", error.exception.detail)
+
+            signed = self._signed_init_data()
+            with self.assertRaises(main.HTTPException) as error:
+                main.verify_init_data(signed + "&auth_date=1")
+            self.assertIn("duplicate_fields", error.exception.detail)
+        finally:
+            main.BOT_TOKEN = old_token
+
+    def test_telegram_init_data_requires_configured_bot_token(self):
+        old_token = main.BOT_TOKEN
+        try:
+            main.BOT_TOKEN = ""
+            with self.assertRaises(main.HTTPException) as error:
+                main.verify_init_data(self._signed_init_data())
+            self.assertEqual(error.exception.status_code, 503)
+        finally:
+            main.BOT_TOKEN = old_token
+
     async def test_friend_room_requires_owner_to_cancel_and_starts_for_both(self):
         room = await main.api_room_create(main.RoomCreateRequest(game="words"), None, "501")
         code = room["code"]
