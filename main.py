@@ -363,13 +363,18 @@ def valid_word(word: str) -> bool:
     w = normalize_word(word)
     if len(w) < 2:
         return False
-    if MORPH is not None:
-        try:
-            parsed = MORPH.parse(w)
-            if parsed and parsed[0].tag.POS in {"VERB", "INFN", "PRTF", "PRTS", "GRND"}:
-                return False
-        except Exception:
-            pass
+    if MORPH is None:
+        # Without morphology, accept only the curated noun list; never let wordfreq
+        # silently re-admit verbs when the dictionary is unavailable.
+        return w in FALLBACK_WORDS
+    try:
+        parsed = MORPH.parse(w)
+        if not parsed:
+            return w in FALLBACK_WORDS
+        if parsed[0].tag.POS in {"VERB", "INFN", "PRTF", "PRTS", "GRND"}:
+            return False
+    except Exception:
+        return w in FALLBACK_WORDS
     if zipf_frequency:
         try:
             return zipf_frequency(w, "ru") >= 1.7 or w in FALLBACK_WORDS
