@@ -865,9 +865,11 @@ HTML = r'''<!doctype html>
 </div><nav class="tabs"><button class="active" data-tab="home" onclick="tab('home',this)"><span>🎮</span>Играть</button><button data-tab="friends" onclick="tab('friends',this)"><span>👥</span>Друзья</button><button data-tab="profile" onclick="tab('profile',this)"><span>👤</span>Профиль</button></nav>
 <script>
 const tg=window.Telegram?.WebApp;tg?.ready();tg?.expand();
-let initData=tg?.initData||'',demoId=localStorage.getItem('gh_demo')||'900000001',me=null,matchId=null,poll=null,gameNow=null;
-const headers=()=>({'Content-Type':'application/json','X-Telegram-Init-Data':initData,'X-Demo-User':(!initData?'900000001':'')});
-async function api(path,method='GET',body=null){let r=await fetch(path,{method,headers:headers(),body:body?JSON.stringify(body):null});let d=await r.json();if(!r.ok)throw Error(d.detail||'Ошибка');return d}
+let demoId=localStorage.getItem('gh_demo')||'900000001',me=null,matchId=null,poll=null,gameNow=null;
+// Telegram may finish exposing WebApp data after the page script starts; read it fresh for every request.
+function telegramInitData(){const webApp=window.Telegram?.WebApp;if(webApp?.initData)return webApp.initData;if(tg?.initData)return tg.initData;return '';}
+const headers=()=>{const initData=telegramInitData();return {'Content-Type':'application/json','X-Telegram-Init-Data':initData,...(!initData?{'X-Demo-User':'900000001'}:{})}};
+async function api(path,method='GET',body=null){const initData=telegramInitData();if(!initData&&!location.hostname.includes('localhost')&&!location.hostname.includes('127.0.0.1'))throw Error('Telegram не передал данные авторизации. Закройте приложение и откройте его кнопкой в чате бота.');let r=await fetch(path,{method,headers:headers(),body:body?JSON.stringify(body):null});let d=await r.json();if(!r.ok)throw Error(d.detail||'Ошибка');return d}
 function show(id){['home','queue','match','profile','friends'].forEach(x=>document.getElementById(x).classList.toggle('hidden',x!==id));}
 function tab(id,el){if(poll){clearInterval(poll);poll=null}show(id);document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));el?.classList.add('active');if(id==='profile')loadMe()}
 async function loadMe(){try{let d=await api('/api/me');me=d.user;let p=d.profile;document.getElementById('profileName').textContent=me.name;document.getElementById('profileId').textContent='ID '+me.id;document.getElementById('level').textContent=Math.floor(p.xp/100)+1;document.getElementById('xp').textContent=p.xp;document.getElementById('wins').textContent=p.wins;document.getElementById('losses').textContent=p.losses;document.getElementById('wrating').textContent=p.words_rating;document.getElementById('mrating').textContent=p.mafia_rating}catch(e){console.warn(e)}}
