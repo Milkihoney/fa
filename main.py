@@ -274,6 +274,15 @@ FALLBACK_WORDS = set(("абажур автобус автор акула апе�
 "туман тыква улица урок утка учитель фабрика флаг фонарь футбол хвост хлеб цвет цветок цепь чай "
 "человек чемодан черепаха черника часы чайник шар школа шоколад шоссе щука экран электричество "
 "яблоко ягода якорь яма ящерица" ).split())
+FALLBACK_WORDS.update(("бежать бегать бежать бегу бежишь бежит бежим бегут бежал бежала бежали "
+"читать читаю читаешь читает читаем читаете читают читал читала читали писать пишу пишешь пишет "
+"говорить говорю говоришь говорит говорим говорят сказал сказала сказать делать делаю делаешь делает "
+"сделать сделал сделала идти иду идешь идет идем идут ходить хожу ходишь ходит ходят смотреть смотрю "
+"смотреться думать думаю думаешь думает знать знаю знаешь знает любить люблю любишь любит играть играю "
+"играешь играет работать работаю работаешь работает жить живу живешь живет петь пою поешь поет "
+"спать сплю спишь спит есть ем ешь ест пить пью пьешь пьет открыть открываю закрыть закрываю "
+"купить покупаю купить продать продавать смеяться смеюсь смеешься смеется прыгать прыгаю плавать плаваю "
+"лететь лечу летишь летит летать летает бежать бегает").split())
 
 
 def normalize_word(word: str) -> str:
@@ -351,7 +360,7 @@ def maybe_make_matches(con: sqlite3.Connection, game: str) -> None:
     # Drop abandoned queue entries so offline clients cannot block matchmaking forever.
     con.execute("DELETE FROM queues WHERE joined_at < ?", (time.time() - 900,))
     rows = con.execute("SELECT user_id,joined_at FROM queues WHERE game=? ORDER BY joined_at", (game,)).fetchall()
-    if game == "words":
+    if game in ("words", "capitals"):
         size = 2
         while len(rows) >= size:
             chosen = [int(r["user_id"]) for r in rows[:size]]
@@ -561,7 +570,7 @@ async def queue_random(x_telegram_init_data: str | None = Header(default=None), 
             return {"status": "matched", "match_id": existing["id"], "game": existing["game"]}
         con.execute("DELETE FROM queues WHERE user_id=?", (user["id"],))
         counts = {}
-        for game in ("words", "mafia"):
+        for game in ("words", "capitals", "mafia"):
             n = con.execute("SELECT COUNT(*) n FROM queues WHERE game=?", (game,)).fetchone()["n"]
             counts[game] = n
         # Choose the queue closest to a match; capitals and words both need one opponent.
@@ -775,7 +784,7 @@ async def words_cmd(message: Message):
         await message.answer("Локальная игра в слова запускается в групповом чате. Глобальная доступна в приложении.", reply_markup=webapp_keyboard())
         return
     with closing(db()) as con:
-        state = {"game": "words", "players": [], "word": random.choice(SEED_WORDS), "used": [], "scores": {}, "round": 1}
+        state = {"game": "words", "players": [], "word": random.choice(SEED_WORDS), "used": [], "scores": {}, "round": 1, "last_user": None}
         state["used"] = [normalize_word(state["word"])]
         con.execute("INSERT INTO chat_games(chat_id,game,state,updated_at) VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET game=excluded.game,state=excluded.state,updated_at=excluded.updated_at",
                     (message.chat.id, "words", json.dumps(state, ensure_ascii=False), time.time()))
@@ -1023,8 +1032,19 @@ async def local_words_messages(message: Message):
         if not word:
             return
         expected = next_letter(state["word"]).lower()
-        if not valid_word(word) or word in state["used"] or not word.startswith(expected):
+        if not valid_word(word):
+            await message.reply("Такого слова не нашёл. Попробуйте другое — подходят существительные, глаголы и другие формы.")
             return
+        if word in state["used"]:
+            await message.reply("Это слово уже было. Повторы запрещены.")
+            return
+        if not word.startswith(expected):
+            await message.reply(f"Нужно слово на букву {expected.upper()}.")
+            return
+        if state.get("last_user") == message.from_user.id:
+            await message.reply("Дайте следующему игроку сделать ход 🙂")
+            return
+        state["last_user"] = message.from_user.id
         state["word"] = word
         state["used"].append(word)
         state["scores"][str(message.from_user.id)] = state["scores"].get(str(message.from_user.id), 0) + len(word)
@@ -1065,7 +1085,7 @@ async function api(path,method='GET',body=null){const initData=telegramInitData(
 function show(id){['home','queue','match','profile','friends'].forEach(x=>document.getElementById(x).classList.toggle('hidden',x!==id));}
 function tab(id,el){if(poll){clearInterval(poll);poll=null}if(id!=='match')closeMatchSocket();show(id);document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));el?.classList.add('active');if(id==='profile')loadMe()}
 async function loadMe(){try{let d=await api('/api/me');me=d.user;let p=d.profile;document.getElementById('profileName').textContent=me.name;document.getElementById('profileId').textContent='ID '+me.id;document.getElementById('level').textContent=Math.floor(p.xp/100)+1;document.getElementById('xp').textContent=p.xp;document.getElementById('wins').textContent=p.wins;document.getElementById('losses').textContent=p.losses;document.getElementById('wrating').textContent=p.words_rating;document.getElementById('mrating').textContent=p.mafia_rating;document.getElementById('crating').textContent=p.capitals_rating}catch(e){console.warn(e)}}
-async function loadLobby(){try{let d=await api('/api/lobby');document.getElementById('wq').textContent=d.words.queued;document.getElementById('mq').textContent=d.mafia.queued;document.getElementById('cq').textContent=d.capitals.queued;document.getElementById('online').textContent=(d.words.playing+d.mafia.playing)+' в игре'}catch(e){document.getElementById('online').textContent='GAMEHUB'}}
+async function loadLobby(){try{let d=await api('/api/lobby');document.getElementById('wq').textContent=d.words.queued;document.getElementById('mq').textContent=d.mafia.queued;document.getElementById('cq').textContent=d.capitals.queued;document.getElementById('online').textContent=(d.words.playing+d.capitals.playing+d.mafia.playing)+' в игре'}catch(e){document.getElementById('online').textContent='GAMEHUB'}}
 async function join(game){gameNow=game;show('queue');document.getElementById('queueTitle').textContent=game==='mafia'?'Собираем комнату Мафии':'Ищем соперника';document.getElementById('queueText').textContent=game==='mafia'?'Нужно от 5 до 8 игроков.':'Нужен ещё один игрок.';document.getElementById('queueEmoji').textContent=game==='words'?'🔤':game==='capitals'?'🌍':'🕵️';try{let d=await api('/api/queue/join','POST',{game});if(d.status==='matched'){matchId=d.match_id;openMatch()}else{document.getElementById('queueNotice').textContent='В очереди: '+d.queued;poll=setInterval(checkQueue,1800)}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
 async function randomGame(){show('queue');document.getElementById('queueTitle').textContent='Подбираем игру';document.getElementById('queueText').textContent='Ищем наиболее подходящую активную очередь…';try{let d=await api('/api/queue/random','POST');gameNow=d.game;if(d.status==='matched'){matchId=d.match_id;openMatch()}else{document.getElementById('queueNotice').textContent='Подбираем: '+(d.game==='words'?'Слова':d.game==='capitals'?'Столицы':'Мафия');poll=setInterval(checkQueue,1800)}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
 async function checkQueue(){try{await loadLobby();let d=await api('/api/queue/status');if(d.status==='matched'){clearInterval(poll);poll=null;matchId=d.match_id;openMatch()}else if(d.status==='searching'){document.getElementById('queueNotice').textContent='В очереди: '+d.queued}}catch(e){document.getElementById('queueNotice').textContent=e.message}}
