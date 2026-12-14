@@ -261,6 +261,65 @@ CAPITALS = {
     "ОАЭ": ["абу даби", "абу-даби"], "Саудовская Аравия": ["эр рияд", "эр-рияд"], "Иран": ["тегеран"],
     "Ирак": ["багдад"], "Пакистан": ["исламабад"], "Непал": ["катманду"], "Шри-Ланка": ["шри джаяварденепура котте", "коломбо"]
 }
+
+# Geographic question packs. Keys are stable mode IDs; values map prompts to accepted answers.
+CAPITALS.update({
+    "Алжир": ["алжир"], "Ангола": ["луанда"], "Бенин": ["порто ново"], "Ботсвана": ["габороне"],
+    "Буркина-Фасо": ["уагадугу"], "Бурунди": ["гитега"], "Габон": ["либревиль"], "Гамбия": ["банжул"],
+    "Гана": ["аккра"], "Гвинея": ["конакри"], "Гвинея-Бисау": ["бисау"], "ДР Конго": ["киншаса"],
+    "Замбия": ["лусака"], "Зимбабве": ["хараре"], "Камерун": ["яунде"], "Либерия": ["монровия"],
+    "Ливия": ["триполи"], "Маврикий": ["порт луи"], "Мадагаскар": ["антананариву"], "Малави": ["лилонгве"],
+    "Мали": ["бамако"], "Мозамбик": ["мапуту"], "Намибия": ["виндхук"], "Нигер": ["ниамей"],
+    "Нигерия": ["абуджа"], "Руанда": ["кигали"], "Сенегал": ["дакар"], "Сомали": ["могадишо"],
+    "Судан": ["хартум"], "Танзания": ["додома"], "Того": ["ломе"], "Тунис": ["тунис"],
+    "Уганда": ["кампала"], "ЦАР": ["банги"], "Чад": ["нджамена"], "ЮАР": ["претория", "кейптаун", "блумфонтейн"]
+})
+EUROPE_COUNTRIES = set("""Россия Франция Германия Италия Испания Португалия Австрия Польша Чехия Венгрия Греция Норвегия Швеция Финляндия Дания Ирландия Великобритания Исландия Украина Беларусь""".split()) | {"Бельгия","Нидерланды","Швейцария","Румыния","Болгария","Сербия","Хорватия","Словения","Словакия","Литва","Латвия","Эстония","Молдова","Албания","Черногория","Северная Македония","Босния и Герцеговина","Люксембург","Мальта","Кипр","Монако","Андорра","Сан-Марино","Лихтенштейн"}
+CAPITALS.update({
+    "Бельгия":["брюссель"],"Нидерланды":["амстердам"],"Швейцария":["берн"],"Румыния":["бухарест"],"Болгария":["софия"],
+    "Сербия":["белград"],"Хорватия":["загреб"],"Словения":["любляна"],"Словакия":["братислава"],"Литва":["вильнюс"],
+    "Латвия":["рига"],"Эстония":["таллин"],"Молдова":["кишинев"],"Албания":["тирана"],"Черногория":["подгорица"],
+    "Северная Македония":["скопье"],"Босния и Герцеговина":["сараево"],"Люксембург":["люксембург"],"Мальта":["валлетта"],
+    "Кипр":["никосия"],"Монако":["монако"],"Андорра":["андорра ла велла"],"Сан-Марино":["сан марино"],"Лихтенштейн":["вадус"]
+})
+AFRICA_COUNTRIES = set("""Алжир Ангола Бенин Ботсвана Буркина-Фасо Бурунди Габон Гамбия Гана Гвинея Гвинея-Бисау ДР Конго Замбия Зимбабве Камерун Кения Либерия Ливия Маврикий Мадагаскар Малави Мали Марокко Мозамбик Намибия Нигер Нигерия Руанда Сенегал Сомали Судан Танзания Того Тунис Уганда ЦАР Чад ЮАР Египет Эфиопия""".split())
+RUSSIAN_CITIES = {
+    "Москва":"Москва","Санкт-Петербург":"Санкт-Петербург","Казань":"Татарстан","Набережные Челны":"Татарстан","Уфа":"Башкортостан","Стерлитамак":"Башкортостан",
+    "Екатеринбург":"Свердловская область","Нижний Тагил":"Свердловская область","Челябинск":"Челябинская область","Магнитогорск":"Челябинская область",
+    "Пермь":"Пермский край","Сочи":"Краснодарский край","Краснодар":"Краснодарский край","Новороссийск":"Краснодарский край","Ростов-на-Дону":"Ростовская область",
+    "Таганрог":"Ростовская область","Волгоград":"Волгоградская область","Астрахань":"Астраханская область","Самара":"Самарская область","Тольятти":"Самарская область",
+    "Саратов":"Саратовская область","Пенза":"Пензенская область","Ульяновск":"Ульяновская область","Ижевск":"Удмуртия","Йошкар-Ола":"Марий Эл",
+    "Чебоксары":"Чувашия","Киров":"Кировская область","Нижний Новгород":"Нижегородская область","Оренбург":"Оренбургская область","Тюмень":"Тюменская область",
+    "Сургут":"Ханты-Мансийский АО","Ханты-Мансийск":"Ханты-Мансийский АО","Салехард":"Ямало-Ненецкий АО","Новосибирск":"Новосибирская область",
+    "Омск":"Омская область","Томск":"Томская область","Кемерово":"Кемеровская область","Новокузнецк":"Кемеровская область","Красноярск":"Красноярский край",
+    "Иркутск":"Иркутская область","Улан-Удэ":"Бурятия","Чита":"Забайкальский край","Якутск":"Якутия","Владивосток":"Приморский край",
+    "Хабаровск":"Хабаровский край","Благовещенск":"Амурская область","Южно-Сахалинск":"Сахалинская область","Петропавловск-Камчатский":"Камчатский край",
+    "Мурманск":"Мурманская область","Архангельск":"Архангельская область","Вологда":"Вологодская область","Ярославль":"Ярославская область",
+    "Кострома":"Костромская область","Иваново":"Ивановская область","Владимир":"Владимирская область","Рязань":"Рязанская область",
+    "Тула":"Тульская область","Калуга":"Калужская область","Брянск":"Брянская область","Курск":"Курская область","Белгород":"Белгородская область"
+}
+WORLD_CITIES = {
+    "Нью-Йорк":"США","Лос-Анджелес":"США","Чикаго":"США","Торонто":"Канада","Ванкувер":"Канада","Мехико":"Мексика",
+    "Рио-де-Жанейро":"Бразилия","Сан-Паулу":"Бразилия","Буэнос-Айрес":"Аргентина","Лондон":"Великобритания","Манчестер":"Великобритания",
+    "Париж":"Франция","Марсель":"Франция","Берлин":"Германия","Мюнхен":"Германия","Гамбург":"Германия","Мадрид":"Испания","Барселона":"Испания",
+    "Рим":"Италия","Милан":"Италия","Амстердам":"Нидерланды","Брюссель":"Бельгия","Цюрих":"Швейцария","Вена":"Австрия","Прага":"Чехия",
+    "Варшава":"Польша","Стокгольм":"Швеция","Осло":"Норвегия","Хельсинки":"Финляндия","Афины":"Греция","Стамбул":"Турция","Анкара":"Турция",
+    "Каир":"Египет","Кейптаун":"ЮАР","Найроби":"Кения","Лагос":"Нигерия","Касабланка":"Марокко","Дубай":"ОАЭ","Тель-Авив":"Израиль",
+    "Тегеран":"Иран","Карачи":"Пакистан","Мумбаи":"Индия","Дели":"Индия","Дакка":"Бангладеш","Бангкок":"Таиланд","Ханой":"Вьетнам",
+    "Хошимин":"Вьетнам","Сингапур":"Сингапур","Куала-Лумпур":"Малайзия","Джакарта":"Индонезия","Манила":"Филиппины","Сеул":"Южная Корея",
+    "Токио":"Япония","Осака":"Япония","Пекин":"Китай","Шанхай":"Китай","Гонконг":"Китай","Сидней":"Австралия","Мельбурн":"Австралия",
+    "Окленд":"Новая Зеландия"
+}
+GEO_MODES = {
+    "capitals_world": ("Столицы мира", "Назовите столицу страны", CAPITALS),
+    "capitals_europe": ("Столицы Европы", "Назовите столицу страны Европы", {k:v for k,v in CAPITALS.items() if k in EUROPE_COUNTRIES}),
+    "capitals_africa": ("Столицы Африки", "Назовите столицу страны Африки", {k:v for k,v in CAPITALS.items() if k in AFRICA_COUNTRIES}),
+    "cities_russia": ("Города России", "В каком регионе находится город", RUSSIAN_CITIES),
+    "cities_world": ("Города мира", "В какой стране находится город", WORLD_CITIES),
+}
+# Keep legacy queue IDs working while routing new geography modes through the same engine.
+GEO_MODES["capitals"] = GEO_MODES["capitals_world"]
+
 FALLBACK_WORDS = set(("абажур автобус автор акула апельсин арбуз бабочка банан берег береза билет бинокль "
 "бобр бумага велосипед ветер вечер вишня волк ворона город гора гриб груша дерево дождь дорога "
 "дружба ёж животное журнал забор завод задача звезда зебра земля зеркало зима зонт игра игла "
@@ -313,10 +372,12 @@ def normalize_capital(value: str) -> str:
     return re.sub(r"[^а-яёa-z]", "", value.lower().replace("ё", "е"))
 
 
-def new_capitals_state(player_ids: list[int]) -> dict[str, Any]:
-    country = random.choice(list(CAPITALS))
-    return {"players": player_ids, "round": 1, "turn": 0, "country": country,
-            "used": [country], "scores": {str(x): 0 for x in player_ids}, "history": [],
+def new_geo_state(player_ids: list[int], mode: str) -> dict[str, Any]:
+    title, prompt_label, bank = GEO_MODES[mode]
+    question = random.choice(list(bank))
+    return {"players": player_ids, "mode": mode, "mode_title": title, "prompt_label": prompt_label,
+            "question": question, "answers": bank[question], "used": [question],
+            "scores": {str(x): 0 for x in player_ids}, "history": [], "round": 1, "turn": 0,
             "deadline": time.time() + TURN_SECONDS, "finished": False, "winner": None}
 
 
@@ -332,8 +393,8 @@ def create_match(con: sqlite3.Connection, game: str, players: list[int]) -> str:
     mid = uuid.uuid4().hex[:12]
     if game == "words":
         state = new_words_state(players)
-    elif game == "capitals":
-        state = new_capitals_state(players)
+    elif game in GEO_MODES:
+        state = new_geo_state(players, game)
     else:
         state = new_mafia_state(players)
     now = time.time()
@@ -360,7 +421,7 @@ def maybe_make_matches(con: sqlite3.Connection, game: str) -> None:
     # Drop abandoned queue entries so offline clients cannot block matchmaking forever.
     con.execute("DELETE FROM queues WHERE joined_at < ?", (time.time() - 900,))
     rows = con.execute("SELECT user_id,joined_at FROM queues WHERE game=? ORDER BY joined_at", (game,)).fetchall()
-    if game in ("words", "capitals"):
+    if game == "words" or game in GEO_MODES:
         size = 2
         while len(rows) >= size:
             chosen = [int(r["user_id"]) for r in rows[:size]]
@@ -402,7 +463,7 @@ def finish_match(con: sqlite3.Connection, row: sqlite3.Row, state: dict[str, Any
     state["winning_team"] = winning_team
     con.execute("UPDATE matches SET status='finished',state=?,updated_at=? WHERE id=?",
                 (json.dumps(state, ensure_ascii=False), time.time(), row["id"]))
-    rating_col = {"words": "words_rating", "capitals": "capitals_rating", "mafia": "mafia_rating"}.get(row["game"], "words_rating")
+    rating_col = {"words": "words_rating", "capitals": "capitals_rating", "capitals_world": "capitals_rating", "capitals_europe": "capitals_rating", "capitals_africa": "capitals_rating", "cities_russia": "capitals_rating", "cities_world": "capitals_rating", "mafia": "mafia_rating"}.get(row["game"], "words_rating")
     for uid in state.get("players", []):
         if row["game"] == "mafia" and winning_team:
             is_mafia = state.get("roles", {}).get(str(uid)) == "мафия"
@@ -530,7 +591,7 @@ async def api_lobby(x_telegram_init_data: str | None = Header(default=None), x_d
     await current_user(x_telegram_init_data, x_demo_user)
     with closing(db()) as con:
         counts = {}
-        for game in ("words", "capitals", "mafia"):
+        for game in ("words", *GEO_MODES.keys(), "mafia"):
             queued = con.execute("SELECT COUNT(*) n FROM queues WHERE game=?", (game,)).fetchone()["n"]
             active = con.execute("SELECT COUNT(*) n FROM matches WHERE game=? AND status='active'", (game,)).fetchone()["n"]
             playing = con.execute("SELECT COUNT(*) n FROM match_players p JOIN matches m ON m.id=p.match_id WHERE m.game=? AND m.status='active'", (game,)).fetchone()["n"]
@@ -542,7 +603,7 @@ async def api_lobby(x_telegram_init_data: str | None = Header(default=None), x_d
 async def queue_join(payload: QueueRequest, x_telegram_init_data: str | None = Header(default=None), x_demo_user: str | None = Header(default=None)):
     user = await current_user(x_telegram_init_data, x_demo_user)
     game = payload.game
-    if game not in ("words", "capitals", "mafia"):
+    if game not in ("words", *GEO_MODES.keys(), "mafia"):
         raise HTTPException(400, "Неизвестная игра")
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")
@@ -626,7 +687,7 @@ async def api_match(match_id: str, x_telegram_init_data: str | None = Header(def
             raise HTTPException(404, "Матч не найден")
         state = json.loads(row["state"])
         if row["status"] == "active" and state.get("deadline") and time.time() > state["deadline"]:
-            if row["game"] in ("words", "capitals"):
+            if row["game"] == "words" or row["game"] in GEO_MODES:
                 other = next((x for x in state["players"] if x != user["id"]), None)
                 # Current turn player loses on timeout.
                 loser = state["players"][state["turn"]]
@@ -693,26 +754,27 @@ async def api_match_action(match_id: str, payload: ActionRequest, x_telegram_ini
                 finish_match(con, row, state, winner)
             else:
                 con.execute("UPDATE matches SET state=?,updated_at=? WHERE id=?", (json.dumps(state, ensure_ascii=False), time.time(), match_id))
-        elif row["game"] == "capitals":
-            if payload.action != "capital":
+        elif row["game"] in GEO_MODES:
+            if payload.action != "geo_answer":
                 raise HTTPException(400, "Неизвестное действие")
             if state["players"][state["turn"]] != user["id"]:
                 raise HTTPException(400, "Сейчас ход другого игрока")
             answer = normalize_capital(str(payload.value or ""))
-            accepted = [normalize_capital(x) for x in CAPITALS[state["country"]]]
+            accepted = [normalize_capital(x) for x in state["answers"]]
             if not answer or answer not in accepted:
                 raise HTTPException(400, "Неверно. Попробуйте ещё раз.")
             state["scores"][str(user["id"])] += 1
-            state["history"].append({"user": user["id"], "name": user_name(user["id"]), "country": state["country"], "answer": str(payload.value).strip()})
-            state["used"].append(state["country"])
+            state["history"].append({"user": user["id"], "name": user_name(user["id"]), "question": state["question"], "answer": str(payload.value).strip()})
+            state["used"].append(state["question"])
             state["round"] += 1
             state["turn"] = (state["turn"] + 1) % len(state["players"])
-            remaining = [c for c in CAPITALS if c not in state["used"]]
+            remaining = [c for c in GEO_MODES[row["game"]][2] if c not in state["used"]]
             if state["round"] > 10 or not remaining:
                 winner = max(state["players"], key=lambda x: state["scores"][str(x)])
                 finish_match(con, row, state, winner)
             else:
-                state["country"] = random.choice(remaining)
+                state["question"] = random.choice(remaining)
+                state["answers"] = GEO_MODES[row["game"]][2][state["question"]]
                 state["deadline"] = time.time() + TURN_SECONDS
                 con.execute("UPDATE matches SET state=?,updated_at=? WHERE id=?", (json.dumps(state, ensure_ascii=False), time.time(), match_id))
         else:
@@ -1164,13 +1226,13 @@ function connectMatchSocket(){if(!matchId)return;closeMatchSocket();const socket
 async function openMatch(){show('match');document.getElementById('matchContent').innerHTML='<div class="card center">Подключаемся к игре…</div>';await refreshMatch();connectMatchSocket();if(poll)clearInterval(poll);poll=setInterval(refreshMatch,5000)}
 async function refreshMatch(){try{let d=await api('/api/match/'+matchId);if(!d.updated_at||d.updated_at!==lastMatchUpdate){lastMatchUpdate=d.updated_at||lastMatchUpdate;renderMatch(d)}if(d.status==='finished'&&poll){clearInterval(poll);poll=null}}catch(e){if(!matchSocket||matchSocket.readyState!==WebSocket.OPEN)document.getElementById('matchContent').innerHTML='<div class="card">'+esc(e.message)+'</div>'}}
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function renderMatch(d){gameNow=d.game;document.getElementById('matchType').textContent=d.game==='words'?'🔤 Слова':d.game==='capitals'?'🌍 Столицы':'🕵️ Мафия';let s=d.state,el=document.getElementById('matchContent');const active=document.activeElement;const typing=active&&active.id==='wordInput';const savedWord=typing?active.value:null;const savedStart=typing?active.selectionStart:null;const savedEnd=typing?active.selectionEnd:null;let mine=false;if(d.game==='words'){let turn=s.players[s.turn];mine=turn===s.me;el.innerHTML=`<div class="card"><div class="muted small">РАУНД ${s.round} / 12</div><div class="word">${esc(s.word.toUpperCase())}</div><div class="muted">Следующая буква: <b>${esc(nextLetterJS(s.word))}</b></div><div class="notice">${mine?'Ваш ход!':'Ходит '+esc(s.player_names[String(turn)]||'соперник')}</div>${mine&&!s.finished?`<div class="inputrow"><input id="wordInput" placeholder="Введите слово" maxlength="30"><button onclick="sendWord()">Ответить</button></div>`:''}</div><div class="card"><b>История</b><div class="log">${(s.history||[]).slice(-8).map(x=>esc(x.name)+': <b>'+esc(x.word.toUpperCase())+'</b>').join('<br>')||'Пока нет ходов'}</div></div><div class="card"><b>Счёт</b>${s.players.map(id=>`<div class="player"><span>${esc(s.player_names[String(id)]||id)} ${id===s.me?'(вы)':''}</span><b>${s.scores[String(id)]||0}</b></div>`).join('')}</div>${s.finished?`<div class="card center"><h2>${s.winner===s.me?'🏆 Вы победили!':'Матч завершён'}</h2><button onclick="goHome()">В лобби</button></div>`:''}`}
+function renderMatch(d){gameNow=d.game;document.getElementById('matchType').textContent=d.game==='words'?'🔤 Слова':d.game!=='words'&&d.game!=='mafia'?'🌍 '+(s.mode_title||'География'):'🕵️ Мафия';let s=d.state,el=document.getElementById('matchContent');const active=document.activeElement;const typing=active&&active.id==='wordInput';const savedWord=typing?active.value:null;const savedStart=typing?active.selectionStart:null;const savedEnd=typing?active.selectionEnd:null;let mine=false;if(d.game==='words'){let turn=s.players[s.turn];mine=turn===s.me;el.innerHTML=`<div class="card"><div class="muted small">РАУНД ${s.round} / 12</div><div class="word">${esc(s.word.toUpperCase())}</div><div class="muted">Следующая буква: <b>${esc(nextLetterJS(s.word))}</b></div><div class="notice">${mine?'Ваш ход!':'Ходит '+esc(s.player_names[String(turn)]||'соперник')}</div>${mine&&!s.finished?`<div class="inputrow"><input id="wordInput" placeholder="Введите слово" maxlength="30"><button onclick="sendWord()">Ответить</button></div>`:''}</div><div class="card"><b>История</b><div class="log">${(s.history||[]).slice(-8).map(x=>esc(x.name)+': <b>'+esc(x.word.toUpperCase())+'</b>').join('<br>')||'Пока нет ходов'}</div></div><div class="card"><b>Счёт</b>${s.players.map(id=>`<div class="player"><span>${esc(s.player_names[String(id)]||id)} ${id===s.me?'(вы)':''}</span><b>${s.scores[String(id)]||0}</b></div>`).join('')}</div>${s.finished?`<div class="card center"><h2>${s.winner===s.me?'🏆 Вы победили!':'Матч завершён'}</h2><button onclick="goHome()">В лобби</button></div>`:''}`}
 else if(d.game==='capitals'){let turn=s.players[s.turn];mine=turn===s.me;el.innerHTML=`<div class="card"><div class="muted small">ВОПРОС ${s.round} / 10</div><div class="word" style="font-size:clamp(28px,7vw,38px);letter-spacing:0">${esc(s.country)}</div><div class="notice">${mine?'Ваш ход — назовите столицу':'Отвечает '+esc(s.player_names[String(turn)]||'соперник')}</div>${mine&&!s.finished?`<div class="inputrow"><input id="capitalInput" placeholder="Введите столицу" maxlength="40"><button onclick="sendCapital()">Ответить</button></div>`:''}</div><div class="card"><b>История ответов</b><div class="log">${(s.history||[]).slice(-8).map(x=>esc(x.name)+': <b>'+esc(x.answer)+'</b> — '+esc(x.country)).join('<br>')||'Пока нет ответов'}</div></div><div class="card"><b>Счёт</b>${s.players.map(id=>`<div class="player"><span>${esc(s.player_names[String(id)]||id)} ${id===s.me?'(вы)':''}</span><b>${s.scores[String(id)]||0}</b></div>`).join('')}</div>${s.finished?`<div class="card center"><h2>${s.winner===s.me?'🏆 Вы победили!':'Матч завершён'}</h2><button onclick="goHome()">В лобби</button></div>`:''}`}
 else{let players=s.players_view||[],myAlive=players.find(x=>x.id===s.me)?.alive,role=s.my_role;let action='';if(!s.finished&&myAlive){if(s.phase==='day'){action=`<div class="title">Дневное голосование</div><div class="grid">${players.filter(x=>x.alive&&x.id!==s.me).map(x=>`<button class="secondary" onclick="mafiaAction('vote',${x.id})">Голос: ${esc(x.name)}</button>`).join('')}</div>`}else if(role==='мафия'||role==='доктор'||role==='детектив'){let a=role==='мафия'?'kill':role==='доктор'?'heal':'investigate';action=`<div class="title">Ночное действие: ${esc(role)}</div><div class="grid">${players.filter(x=>x.alive&&(x.id!==s.me||role==='доктор')).map(x=>`<button class="secondary" onclick="mafiaAction('${a}',${x.id})">${role==='мафия'?'Устранить':role==='доктор'?'Защитить':'Проверить'}: ${esc(x.name)}</button>`).join('')}</div>`}}el.innerHTML=`<div class="card"><div class="muted small">ДЕНЬ ${s.round}</div><div class="word">${s.finished?'Игра окончена':s.phase==='night'?'🌙 Ночь':'☀️ День'}</div><div>Ваша роль: <b>${esc(role||'—')}</b></div><div class="notice">${myAlive?'Вы в игре':'Вы выбыли'}</div>${s.private_result?`<div class="card">🔎 ${esc(s.private_result)}</div>`:''}${action}</div><div class="card"><b>Игроки</b>${players.map(p=>`<div class="player"><span>${esc(p.name)} ${p.id===s.me?'(вы)':''}</span><span class="pill">${p.alive?'В игре':(p.role||'Выбыл')}</span></div>`).join('')}</div><div class="card"><b>События</b><div class="log">${(s.log||[]).slice(-10).map(esc).join('<br>')}</div></div>${s.finished?`<div class="card center"><h2>${s.winning_team&&((s.winning_team==='mafia'&&s.my_role==='мафия')||(s.winning_team==='town'&&s.my_role!=='мафия'))?'🏆 Ваша команда победила!':'Матч завершён'}</h2><button onclick="goHome()">В лобби</button></div>`:''}`}
 if(typing&&mine&&!s.finished){const restored=document.getElementById('wordInput');if(restored){restored.value=savedWord;restored.focus();try{restored.setSelectionRange(savedStart,savedEnd)}catch(e){}}}}
 function nextLetterJS(w){let a=String(w).toUpperCase().replace(/[^А-ЯЁ]/g,'').replace(/Ё/g,'Е');for(let i=a.length-1;i>=0;i--)if(!'ЬЪЫ'.includes(a[i]))return a[i];return 'А'}
 async function sendWord(){let v=document.getElementById('wordInput')?.value.trim();if(!v)return;try{await api('/api/match/'+matchId+'/action','POST',{action:'word',value:v});await refreshMatch()}catch(e){alert(e.message)}}
-async function sendCapital(){let v=document.getElementById('capitalInput')?.value.trim();if(!v)return;try{await api('/api/match/'+matchId+'/action','POST',{action:'capital',value:v});await refreshMatch()}catch(e){alert(e.message)}}
+async function sendCapital(){let v=document.getElementById('capitalInput')?.value.trim();if(!v)return;try{await api('/api/match/'+matchId+'/action','POST',{action:'geo_answer',value:v});await refreshMatch()}catch(e){alert(e.message)}}
 async function mafiaAction(action,target){try{await api('/api/match/'+matchId+'/action','POST',{action,value:target});await refreshMatch()}catch(e){alert(e.message)}}
 function shareApp(){if(tg?.openTelegramLink&&location.href)tg.openTelegramLink('https://t.me/share/url?url='+encodeURIComponent(location.href)+'&text='+encodeURIComponent('Пойдём играть в GAMEHUB!'));else alert('Открой приложение через Telegram, чтобы пригласить друга.')}
 loadMe();loadLobby();setInterval(loadLobby,8000);
