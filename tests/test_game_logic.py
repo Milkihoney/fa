@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -53,6 +54,31 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["id"], 812345)
         finally:
             main.BOT_TOKEN = old_token
+
+    def test_database_migrates_legacy_user_rating_columns(self):
+        legacy_path = os.path.join(self.temp_dir.name, "legacy.sqlite3")
+        with closing(sqlite3.connect(legacy_path)) as con:
+            con.execute("""CREATE TABLE users (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL, username TEXT DEFAULT '',
+                xp INTEGER NOT NULL DEFAULT 0, words_rating INTEGER NOT NULL DEFAULT 1000,
+                wins INTEGER NOT NULL DEFAULT 0, losses INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
+            )""")
+            con.commit()
+        old_path = main.DATABASE_PATH
+        try:
+            main.DATABASE_PATH = legacy_path
+            main.init_db()
+            with closing(main.db()) as con:
+                columns = {row["name"] for row in con.execute("PRAGMA table_info(users)")}
+            self.assertIn("capitals_rating", columns)
+            self.assertIn("mafia_rating", columns)
+            with closing(main.db()) as con:
+                self.assertIsNotNone(con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_match_players_user'"
+                ).fetchone())
+        finally:
+            main.DATABASE_PATH = old_path
 
     def test_health_checks_database_connectivity(self):
         result = main.health()
