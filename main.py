@@ -40,7 +40,9 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("gamehub")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8000").rstrip("/")
+PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8000").strip().rstrip("/")
+if PUBLIC_URL and not PUBLIC_URL.startswith(("http://", "https://")):
+    PUBLIC_URL = "https://" + PUBLIC_URL
 BOT_USERNAME = os.getenv("TELEGRAM_BOT_USERNAME", "")
 DATABASE_PATH = os.getenv("DATABASE_PATH", "gamehub.sqlite3")
 DEV_MODE = os.getenv("DEV_MODE", "false").lower() == "true"
