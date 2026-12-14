@@ -245,7 +245,9 @@ def verify_init_data(init_data: str) -> dict[str, Any]:
         if not isinstance(user, dict) or not isinstance(user.get("id"), int) or user["id"] <= 0:
             raise ValueError("invalid user")
         return user
-    except Exception:
+    except Exception as exc:
+        # Never log initData, its hash, or the bot token; log only the validation failure.
+        log.warning("Telegram initData validation failed: %s: %s", type(exc).__name__, str(exc)[:160])
         raise HTTPException(401, "Не удалось проверить авторизацию Telegram")
 
 
