@@ -141,7 +141,7 @@ def verify_init_data(init_data: str) -> dict[str, Any]:
         now = time.time()
         if auth_date <= 0 or auth_date > now + 60 or now - auth_date > 86400:
             raise ValueError("expired or future auth_date")
-        data_check = "\\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        data_check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
         secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
         calculated = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(calculated, received_hash):
