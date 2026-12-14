@@ -38,6 +38,8 @@ For Bothost or another host, configure these environment variables:
 
 At startup, the application calls Telegram `getMe` and logs the public bot username and ID. Check that the logged username is the same bot whose Mini App users opened. The token itself is never logged. The `/health` endpoint also checks that SQLite can be opened and queried; a healthy response includes `"database": "ok"`.
 
+Telegram authorization follows Telegram's current bot-token HMAC rules: every initData field is included in the check string except `hash` (including the optional `signature` field). The optional `signature` is excluded only when a third party performs the separate Ed25519 validation.
+
 Telegram authorization failures now include a safe diagnostic code:
 - `bad_hash` — the initData signature does not match the configured bot token. First check that `BOT_TOKEN` belongs to the bot shown in the startup log and that the Mini App is opened from that bot.
 - `expired_or_future_auth_date` — the launch data is stale or the server clock is wrong; fully close and reopen the Mini App.
