@@ -261,8 +261,9 @@ def verify_init_data(init_data: str) -> dict[str, Any]:
         pairs = dict(parsed)
 
         received_hash = pairs.pop("hash", "")
-        # Telegram's optional Ed25519 signature is not part of the bot-token HMAC check string.
-        pairs.pop("signature", None)
+        # For bot-token HMAC, Telegram requires every received field except "hash".
+        # The optional "signature" field is included here; it is excluded only from
+        # the separate Ed25519 third-party validation data-check string.
         if not re.fullmatch(r"[0-9a-fA-F]{64}", received_hash):
             reason = "missing_or_invalid_hash"
             raise ValueError(reason)
