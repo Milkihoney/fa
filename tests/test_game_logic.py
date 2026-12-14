@@ -44,6 +44,21 @@ class GameHubLogicTests(unittest.IsolatedAsyncioTestCase):
         finally:
             main.BOT_TOKEN = old_token
 
+    def test_telegram_init_data_ignores_optional_ed25519_signature_field(self):
+        old_token = main.BOT_TOKEN
+        try:
+            main.BOT_TOKEN = "unit-test-token"
+            signed = self._signed_init_data() + "&signature=optional-signature"
+            result = main.verify_init_data(signed)
+            self.assertEqual(result["id"], 812345)
+        finally:
+            main.BOT_TOKEN = old_token
+
+    def test_health_checks_database_connectivity(self):
+        result = main.health()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["database"], "ok")
+
     def test_telegram_init_data_rejects_tampering_and_wrong_token(self):
         old_token = main.BOT_TOKEN
         try:
